@@ -82,6 +82,37 @@ def test_worker_config_out_of_range_raises(field_name, value):
 
 
 @pytest.mark.parametrize(
+    "service_name",
+    [
+        "",
+        "has space",
+        "has:colon",
+        "has/slash",
+        "-leading-dash",
+        ".leading-dot",
+        "a" * 256,
+    ],
+)
+def test_worker_config_invalid_service_name_raises(service_name):
+    """A name that is not a valid Valkey key discriminator is rejected.
+
+    A colon in particular would produce a five-segment heartbeat key that
+    discovery silently skips, hiding the worker.
+    """
+    with pytest.raises(msgspec.ValidationError):
+        WorkerConfig(service_name=service_name)
+
+
+@pytest.mark.parametrize(
+    "service_name",
+    ["svc", "example-worker", "ModbusService", "a.b_c-d", "a" * 255],
+)
+def test_worker_config_valid_service_name_accepted(service_name):
+    cfg = WorkerConfig(service_name=service_name)
+    assert cfg.service_name == service_name
+
+
+@pytest.mark.parametrize(
     ("field_name", "value"),
     [
         ("max_concurrent_tasks", 0),

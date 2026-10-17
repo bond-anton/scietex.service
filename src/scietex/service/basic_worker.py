@@ -26,6 +26,7 @@ from .config import (
     DEFAULT_MANAGER_RESTART_BACKOFF,
     DEFAULT_MANAGER_SHUTDOWN_TIMEOUT,
     DEFAULT_WATCHDOG_INTERVAL,
+    MIN_HEARTBEAT_TTL,
     WorkerConfig,
     prepare_conf_dir,
 )
@@ -121,13 +122,20 @@ class BasicWorker:
         self.__heartbeat_interval: float = (
             cfg.heartbeat_interval if cfg.heartbeat_interval is not None else DEFAULT_HEARTBEAT_INTERVAL
         )
+        # Derived TTLs are clamped to MIN_HEARTBEAT_TTL: a sub-second heartbeat
+        # interval would otherwise derive a TTL below one second, and the
+        # expiry is written as ``int(ttl)`` seconds — flooring to 0 and expiring
+        # the key immediately. Explicit configs are range-checked in
+        # ``WorkerConfig.__post_init__``; only the derived path needs the clamp.
         self.__active_ttl: float = (
-            cfg.active_ttl if cfg.active_ttl is not None else self.__heartbeat_interval * DEFAULT_ACTIVE_TTL_MULTIPLIER
+            cfg.active_ttl
+            if cfg.active_ttl is not None
+            else max(self.__heartbeat_interval * DEFAULT_ACTIVE_TTL_MULTIPLIER, MIN_HEARTBEAT_TTL)
         )
         self.__inactive_ttl: float = (
             cfg.inactive_ttl
             if cfg.inactive_ttl is not None
-            else self.__heartbeat_interval * DEFAULT_INACTIVE_TTL_MULTIPLIER
+            else max(self.__heartbeat_interval * DEFAULT_INACTIVE_TTL_MULTIPLIER, MIN_HEARTBEAT_TTL)
         )
         self.__watchdog_interval: float = (
             cfg.watchdog_interval if cfg.watchdog_interval is not None else DEFAULT_WATCHDOG_INTERVAL
@@ -280,10 +288,11 @@ class BasicWorker:
         """Lifetime in seconds of an ``active`` heartbeat entry (read-only).
 
         A ``None`` configuration value resolves to
-        ``DEFAULT_ACTIVE_TTL_MULTIPLIER × heartbeat_interval``; a non-``None``
-        value is validated against ``[MIN_HEARTBEAT_TTL, MAX_HEARTBEAT_TTL]``
-        and must exceed ``heartbeat_interval`` at construction. Resolution
-        happens eagerly in ``__init__`` (AR-080).
+        ``DEFAULT_ACTIVE_TTL_MULTIPLIER × heartbeat_interval``, clamped to at
+        least ``MIN_HEARTBEAT_TTL``; a non-``None`` value is validated against
+        ``[MIN_HEARTBEAT_TTL, MAX_HEARTBEAT_TTL]`` and must exceed
+        ``heartbeat_interval`` at construction. Resolution happens eagerly in
+        ``__init__`` (AR-080).
         """
         return self.__active_ttl
 
@@ -292,9 +301,10 @@ class BasicWorker:
         """Lifetime in seconds of an ``inactive`` heartbeat entry (read-only).
 
         A ``None`` configuration value resolves to
-        ``DEFAULT_INACTIVE_TTL_MULTIPLIER × heartbeat_interval``; a non-``None``
-        value is validated against ``[MIN_HEARTBEAT_TTL, MAX_HEARTBEAT_TTL]``
-        at construction. Resolution happens eagerly in ``__init__`` (AR-080).
+        ``DEFAULT_INACTIVE_TTL_MULTIPLIER × heartbeat_interval``, clamped to at
+        least ``MIN_HEARTBEAT_TTL``; a non-``None`` value is validated against
+        ``[MIN_HEARTBEAT_TTL, MAX_HEARTBEAT_TTL]`` at construction. Resolution
+        happens eagerly in ``__init__`` (AR-080).
         """
         return self.__inactive_ttl
 

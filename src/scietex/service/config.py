@@ -6,7 +6,7 @@ from pathlib import Path
 
 import msgspec
 
-from ._validation import validate_range
+from ._validation import validate_range, validate_service_name
 from .config_reload import ReloadableSettings
 
 _DEFAULT_XDG_DIR = Path.home() / ".config" / "scietex"
@@ -76,7 +76,12 @@ MAX_HEARTBEAT_INTERVAL: float = 600
 # Heartbeat entry lifetime. ``None`` derives the TTL from the heartbeat
 # interval: an active entry survives two missed beats, an inactive one lingers
 # long enough for a monitoring client to observe the death before it expires.
-DEFAULT_ACTIVE_TTL_MULTIPLIER: float = 2
+#
+# The active multiplier is 3, not 2: the heartbeat manager shares the event loop
+# with the workload, so a single slow beat (a CPU-bound handler, a stalled
+# Valkey round-trip) must not expire the key and report a healthy worker as
+# offline. At 3x the entry tolerates two consecutive missed beats.
+DEFAULT_ACTIVE_TTL_MULTIPLIER: float = 3
 DEFAULT_INACTIVE_TTL_MULTIPLIER: float = 10
 MIN_HEARTBEAT_TTL: float = 1
 MAX_HEARTBEAT_TTL: float = 86400
@@ -189,6 +194,7 @@ class WorkerConfig(msgspec.Struct, frozen=True):
     manager_restart_backoff: float | None = None
 
     def __post_init__(self) -> None:
+        validate_service_name(self.service_name)
         validate_range(
             self.heartbeat_interval,
             "heartbeat_interval",

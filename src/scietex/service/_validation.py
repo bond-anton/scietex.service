@@ -5,7 +5,35 @@ optional :mod:`scietex.service.valkey.config` can import it without the valkey
 package reaching into a private name of the core config module (AR-079).
 """
 
+import re
+
 import msgspec
+
+# Service names double as Valkey key discriminators (``scietex:{name}:...``), so
+# they must not be empty, padded, or contain the ``:`` separator. Mirrors the
+# API's ``ServiceNameStr`` constraint; a name with a colon would produce a
+# five-segment heartbeat key that discovery silently skips.
+_SERVICE_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+_SERVICE_NAME_MAX_LENGTH = 255
+
+
+def validate_service_name(value: str, name: str = "service_name") -> None:
+    """Raise ``msgspec.ValidationError`` if ``value`` is not a valid service name.
+
+    Args:
+        value: The service name to validate.
+        name: Field name used in the error message.
+
+    Raises:
+        msgspec.ValidationError: If ``value`` is empty, longer than 255
+            characters, or contains characters outside ``[a-zA-Z0-9._-]``
+            (notably the ``:`` key separator).
+    """
+    if not value or len(value) > _SERVICE_NAME_MAX_LENGTH or not _SERVICE_NAME_PATTERN.match(value):
+        raise msgspec.ValidationError(
+            f"{name} must match {_SERVICE_NAME_PATTERN.pattern!r} and be at most "
+            f"{_SERVICE_NAME_MAX_LENGTH} characters, got {value!r}"
+        )
 
 
 def validate_range(

@@ -361,4 +361,38 @@ async def test_cancelled_startup_after_managers_start_unwinds_them():
         await asyncio.sleep(0.01)
 
     assert worker.state is ServiceStatus.STOPPED
+
+
+def test_active_ttl_derives_from_interval_with_margin():
+    """A default active TTL tolerates two missed beats (3x the interval)."""
+    worker = BasicWorker(WorkerConfig(service_name="test_service", version="1.0.0", heartbeat_interval=10))
+
+    assert worker.active_ttl == 30
+
+
+def test_active_ttl_derivation_clamped_to_minimum():
+    """A sub-second interval must not derive a TTL below one second.
+
+    The expiry is written as ``int(ttl)`` seconds, so a derived TTL under one
+    second would floor to zero and expire the key immediately.
+    """
+    worker = BasicWorker(WorkerConfig(service_name="test_service", version="1.0.0", heartbeat_interval=0.1))
+
+    assert worker.active_ttl == 1
+
+
+def test_inactive_ttl_derivation_clamped_to_minimum():
+    """The inactive TTL is clamped the same way as the active one."""
+    worker = BasicWorker(WorkerConfig(service_name="test_service", version="1.0.0", heartbeat_interval=0.1))
+
+    assert worker.inactive_ttl == 1
+
+
+def test_explicit_active_ttl_is_not_clamped():
+    """An explicit TTL is range-checked at construction, not clamped."""
+    worker = BasicWorker(
+        WorkerConfig(service_name="test_service", version="1.0.0", heartbeat_interval=10, active_ttl=25)
+    )
+
+    assert worker.active_ttl == 25
     assert "Race" not in worker.manager_runtime.tasks
