@@ -34,6 +34,9 @@ class HeartbeatCoreFields(TypedDict):
 
     core_settings: dict[str, int | float]
     restart_required_fields: list[str]
+    config_source: str
+    config_revision: int
+    config_hash: str
 
 
 class TransportWorker(TaskProcessor):
@@ -150,17 +153,23 @@ class TransportWorker(TaskProcessor):
         raise NotImplementedError
 
     def _heartbeat_core_fields(self) -> HeartbeatCoreFields:
-        """Build the core-settings fields shared by every heartbeat write site.
+        """Build the config fields shared by every heartbeat write site.
 
         ``core_settings`` is the effective reloadable snapshot as a plain dict
         (``msgspec.to_builtins``), and ``restart_required_fields`` the concrete
-        config field names that are not reloadable. Returning one dict lets each
-        transport spread the same two keyword arguments without repeating the
-        conversion.
+        config field names that are not reloadable. ``config_source``,
+        ``config_revision``, and ``config_hash`` describe the layer that last
+        applied the effective config, so a reader can tell a worker running on
+        its local ``config.yml`` snapshot (``"file"``) from one on a remote
+        delivery. Returning one dict lets each transport spread the same
+        keyword arguments without repeating the conversion.
         """
         return {
             "core_settings": msgspec.to_builtins(self._current_reloadable_settings()),
             "restart_required_fields": self._restart_required_fields(),
+            "config_source": self.config_source,
+            "config_revision": self.config_revision,
+            "config_hash": self.config_hash,
         }
 
     def _log_config_outcome(self, outcome: ConfigApplyOutcome, source: str) -> None:

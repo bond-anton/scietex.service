@@ -59,6 +59,15 @@ class Heartbeat(msgspec.Struct, frozen=True):
         restart_required_fields: Names of the concrete config fields that are
             not hot-reloadable (they require a restart to change), or ``None``
             for a producer that does not report them.
+        config_source: Label of the layer that last applied the effective
+            config (``"default"``, ``"file"``, ``"remote"``, or ``"inline"``),
+            or ``None`` for a producer that does not report it. ``"file"``
+            means the worker is running on its local ``config.yml`` snapshot
+            (L2) rather than a remote delivery (L3).
+        config_revision: Revision of the last successfully applied config, or
+            ``None`` for a producer that does not report it.
+        config_hash: Hash of the last successfully applied config, or ``None``
+            for a producer that does not report it.
         timestamp: UTC timestamp of this heartbeat entry (defaults to
             ``datetime.now(timezone.utc)`` at construction time).
     """
@@ -92,4 +101,9 @@ class Heartbeat(msgspec.Struct, frozen=True):
     # sit above ``timestamp`` for the same default_factory ordering constraint.
     core_settings: dict[str, int | float] | None = None
     restart_required_fields: list[str] | None = None
+    # Optional for the same reason as the fields above: a worker that predates
+    # config provenance omits them and decodes to None rather than failing.
+    config_source: str | None = None
+    config_revision: int | None = None
+    config_hash: str | None = None
     timestamp: datetime = msgspec.field(default_factory=lambda: datetime.now(timezone.utc))
