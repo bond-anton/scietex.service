@@ -75,19 +75,69 @@ The MQTT marker is published once per task delivery, when the task first enters
 
 ## Read model
 
-Control is read with plain `XREAD` (Valkey) or a subscription (MQTT) plus an
-in-memory cursor seeded to the stream tail at startup. There is **no
-consumer group, no PEL, no lease, and no local cursor file**.
+On Valkey both control lanes are read exactly like the task lane: with
+`XREADGROUP ">"` in a consumer group, so the **server** holds the read position
+and a command published before the worker's first poll is still delivered.
 
-The tail is resolved once, at startup, to a concrete entry id (`XINFO STREAM`'s
-`last-generated-id`, or `0-0` for a stream that does not exist yet). The cursor
-is never left as the literal `$`: `XREAD` re-resolves `$` to the live tail on
-every call, so a `$` cursor would skip any command published between polls. The
-read itself is non-blocking — no `BLOCK` argument is sent.
+Each worker owns one group, named after its resolved `consumer_name` plus the
+fixed suffix `:control` (`scietex:{service}:{instance_id}:control` by default).
+The name is derived from the consumer rather than the stream because the
+broadcast stream is service-scoped: a stream-derived name would be identical for
+every worker, and the workers would compete for broadcast entries instead of
+each receiving every one.
 
-The consequence is deliberate: a command published while a worker is down is
-**skipped, not replayed**. Stale replay is structurally impossible, and control
-is **never retried**. A directed command does not survive a worker restart.
+| Lane | Group created at | Guarantee |
+|---|---|---|
+| Directed | `0-0` | at-least-once delivery / at-most-once effect |
+| Broadcast | `$` (current tail) | at-most-once per worker |
+
+**Directed — at-least-once delivery, at-most-once effect.** The key embeds
+`instance_id`, so every entry in the directed stream was addressed to this
+instance; the group starts at the beginning and none may be skipped. The entry
+is `XACK`ed (then `XDEL`ed) only after the handler returns a non-error result; a
+crash mid-handler leaves it pending. Pending entries are **never reclaimed**: the
+stream is per-process, it is deleted on graceful shutdown and expires under
+`active_ttl` on a crash, so there is nobody to reclaim for. The effect is
+therefore abandoned on failure, not retried — a pending entry records that the
+command was *seen*, not that it was *finished*.
+
+**Broadcast — at-most-once per worker.** The group is created at `$` at startup,
+so nothing from a previous boot is replayed. Replay would be worse than loss
+here: a replayed `worker:stop` from a previous boot would stop a worker that had
+just been started, and a replayed `config:store` would re-assert an intent
+nobody currently holds. Losing one broadcast is recoverable — the desired state
+is shared, so the next `config:apply` or reload converges.
+
+Both groups are created in `initialize()`, before the first read and before the
+worker advertises readiness. `BUSYGROUP` is tolerated (the group already exists,
+its position preserved) and logged at `WARNING`; any other creation error fails
+startup. The read itself is non-blocking — no `BLOCK` argument is sent — and
+runs after the data read on each poll.
+
+### Sharp edge: a missing control group
+
+The transport maps every stream-read error, including `NOGROUP`, to a connection
+failure and takes its single reconnect path. A control group that was never
+created therefore **looks like a reconnect loop**, not a configuration error: the
+worker connects, logs `Failed to fetch/parse control task from Valkey stream:
+... NOGROUP ...` at DEBUG on every poll, and cycles. Data may keep flowing,
+because the data group is created on a separate path, so the loop can look
+intermittent.
+
+Check, in order: `XINFO GROUPS` on both control streams for
+`<consumer_name>:control`; the startup INFO line
+`directed control consumer group ready: group=... last-delivered-id=...` (and its
+`broadcast` twin) — absent means group creation never ran; a `WARNING` that
+creation failed with something other than `BUSYGROUP`; and whether the process
+reimplements `initialize()` without calling the parent.
+
+This is a known sharp edge, not a supported configuration. v6.3.0 documents it
+rather than special-casing `NOGROUP`, because a `NOGROUP` following a failover
+*should* reconnect and retry.
+
+Control is **never retried** in either lane, and a directed command published
+while its worker is down is dropped — the restarting process has a new
+`instance_id`, hence a new stream.
 
 ## Retention
 
@@ -95,11 +145,17 @@ Retention mirrors the heartbeat model:
 
 - Every control `XADD` uses `MAXLEN ~ control_stream_maxlen` (default `1000`,
   bounds `[1, 100000]`).
+- An entry leaves the stream when it is handled: `XACK` then `XDEL`, and only
+  on a non-error result. What `MAXLEN` bounds is the residue — commands read but
+  never acknowledged, and entries written while no consumer was reading.
 - The **directed** stream additionally carries an `active_ttl` expiry, refreshed
   on the heartbeat tick alongside the worker's status key, so a departed
-  worker's directed stream expires on its own.
+  worker's directed stream expires on its own. `cleanup()` also drops this
+  worker's consumer from the directed group before deleting the stream.
 - The **broadcast** stream has `MAXLEN` only — it is shared, so no single worker
-  may expire it.
+  may expire it. Its group is deliberately left behind at shutdown so a restart
+  resumes instead of replaying; each worker lifetime therefore adds one group to
+  the service-scoped stream.
 
 ## MQTT inbox partitioning
 
@@ -137,6 +193,11 @@ registry.
 | MQTT | `control_topic` | `scietex/{service}/control/{instance_id}` |
 | MQTT | `control_broadcast_topic` | `scietex/{service}/control` |
 | MQTT | `control_qos` | `1` |
+
+The Valkey control **group name is derived, not configured**:
+`f"{consumer_name}{CONTROL_GROUP_SUFFIX}"` with `CONTROL_GROUP_SUFFIX = ":control"`
+(`valkey/config.py`), which resolves to `scietex:{service}:{instance_id}:control`
+by default. It is one group per worker, used on both control streams.
 
 ## API
 

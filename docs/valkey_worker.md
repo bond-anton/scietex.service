@@ -91,6 +91,15 @@ shared across all replicas of a service; worker-scoped keys are unique per
 | Heartbeat key | `scietex:{service_name}:{instance_id}:status` (configurable via `heartbeat_key`) | worker-scoped |
 | Log stream | `scietex:{service_name}:{instance_id}:log` (configurable via `log_stream_name`) | worker-scoped |
 | Directed control stream | `scietex:{service_name}:control:{instance_id}` (configurable via `control_stream_name`) | worker-scoped |
+| Broadcast control stream | `scietex:{service_name}:control` (configurable via `control_broadcast_stream_name`) | service-scoped |
+| Control group | `scietex:{service_name}:{instance_id}:control` — resolved `consumer_name` + `CONTROL_GROUP_SUFFIX` (`":control"`), used on both control streams | worker-scoped |
+
+Both control streams are read with `XREADGROUP ">"` in that one control group,
+created in `initialize()`: the directed group at `0-0` (every entry in that
+stream was addressed to this instance, so none may be skipped) and the broadcast
+group at `$` (a previous boot's commands must not be replayed). The group is
+derived from the consumer rather than the stream so that every worker gets its
+own group on the shared broadcast stream and the fan-out survives.
 
 The heartbeat key is the worker's liveness record and carries its own expiry
 (`active_ttl` while running, `inactive_ttl` after a graceful shutdown). There is
@@ -283,12 +292,13 @@ Initialize the worker and prepare the Valkey task stream.
 
 ```python
 async def initialize(self) -> bool:
-    """Start handlers, connect to Valkey, create consumer group."""
+    """Start handlers, connect to Valkey, create the consumer groups."""
 ```
 
 Returns `True` if the parent initialization and Valkey connection
-succeed, and the consumer group is ready. `False` if the parent
-initialization fails or the client is unavailable.
+succeed, and the data and control consumer groups are ready. `False` if the
+parent initialization fails, the client is unavailable, or control group
+creation fails for a reason other than `BUSYGROUP`.
 
 ### cleanup()
 

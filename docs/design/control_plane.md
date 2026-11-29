@@ -1,6 +1,6 @@
 # Cross-Worker Control Plane for `scietex.service`
 
-**Status:** design (not implemented)
+**Status:** implemented (v5.0.0; Valkey read model revised in v6.3.0)
 **Target release:** v5.0.0
 **Branch:** `v5`
 **Motivation:** AR-123 (`docs/reviews/architecture/2026-09-20-1.md`) — control
@@ -32,9 +32,11 @@ from the data delivery path entirely.
 - Keep the change pure-Python with **no new dependencies**; reuse `msgspec`,
   `glide`, and `aiomqtt` as today.
 - Deliver control commands as **event-only, never-retried** messages: no lease,
-  no consumer group, no recovery. A command published while a worker is down is
-  intentionally dropped (tail-seek, §4.2); retention is bounded by `MAXLEN` and,
-  for the directed stream, a heartbeat-refreshed TTL (§4.3).
+  no recovery pass, no retry. On Valkey the read is at-least-once in the
+  consumer-group sense (§4.1) while the *effect* is at-most-once — an
+  unacknowledged entry is left pending and never reclaimed. A command published
+  while a worker is down is still lost (§4.2); retention is bounded by `MAXLEN`
+  and, for the directed stream, a heartbeat-refreshed TTL (§4.3).
 - Make the task → owning-worker resolution possible so a submitter can address a
   `task:cancel` to the right worker (`TaskStatus.instance_id`, §3.4).
 - Keep `TaskTransport` unchanged: the split is internal to each transport's
@@ -69,19 +71,27 @@ from the data delivery path entirely.
 | Purpose | Stream | Read model | Retention |
 |---|---|---|---|
 | Data (unchanged) | `scietex:{service}:tasks` | `XREADGROUP` on `scietex:{service}:task_group` | `XACK` + `XDEL` |
-| Directed control | `scietex:{service}:control:{instance_id}` | `XREAD` from tail, in-memory cursor | `MAXLEN ~ 1000` + TTL (`active_ttl`) |
-| Broadcast control | `scietex:{service}:control` | `XREAD` from tail, in-memory cursor | `MAXLEN ~ 1000` |
+| Directed control | `scietex:{service}:control:{instance_id}` | `XREADGROUP ">"` on `{consumer_name}:control`, group created at `0-0` | `XACK` + `XDEL` after a non-error result; `MAXLEN ~ 1000` + TTL (`active_ttl`) |
+| Broadcast control | `scietex:{service}:control` | `XREADGROUP ">"` on `{consumer_name}:control`, group created at `$` | `XACK` + `XDEL` after a non-error result; `MAXLEN ~ 1000` |
 
 Rationale:
 
 - The **directed** stream name embeds `instance_id`, so the stream itself is
-  the address. It has exactly one intended reader.
-- The **broadcast** stream is shared and must fan out to **every** worker. Plain
-  `XREAD` gives every reader every entry, which is the fan-out mechanism; a
-  consumer group would deliver each entry to only one worker.
-- Neither control stream uses a consumer group, so neither has a PEL, a lease,
-  or recovery. Retention is `MAXLEN` (bounded ring buffer) plus, for the directed
-  stream, a TTL refreshed on the heartbeat tick (§4.3).
+  the address. It has exactly one intended reader, and its group starts at
+  `0-0`: every entry it holds was published for this instance, so none may be
+  skipped — including one published before the worker's first poll.
+- The **broadcast** stream is shared and must fan out to **every** worker. Each
+  worker reads it in its own group, derived from the resolved consumer name
+  (`{consumer_name}:control`, `CONTROL_GROUP_SUFFIX`) rather than from the
+  stream, so the groups do not compete: every group receives every entry once.
+  One shared group would deliver each broadcast command to a single worker.
+- Both groups do have a pending list, but **nothing ever reclaims it**: there
+  is no recovery pass over a control stream, so a pending entry is a trace of
+  an abandoned command, not a queue (§4.5, §4.7). Groups are created at
+  `initialize()`, before the first read and before readiness. A broadcast group
+  starts at `$`, so a previous boot's entries are never replayed (§4.2).
+  Retention is `MAXLEN` (bounded ring buffer) plus, for the directed stream, a
+  TTL refreshed on the heartbeat tick (§4.3).
 - `instance_id` is the same identifier already used for the heartbeat key
   (`scietex:{service}:{instance_id}:status`, `valkey/worker.py:169`) and the
   registry, so discovery is unchanged.
@@ -113,7 +123,8 @@ Rationale:
   inbox is in-memory and per-process (§5.1), so it holds a command only until
   the drain picks it up and does not survive a crash. Control is event-only: a
   command missed while the worker was down is **not** replayed — that is
-  intentional, matching the Valkey tail-seek (§4.2).
+  intentional, and matches the Valkey broadcast lane, whose group starts at `$`
+  (§4.2).
 
 ---
 
@@ -131,8 +142,8 @@ Why not an envelope field (e.g. `TaskData.target_worker`)?
 - On Valkey, a stream is consumed by a group; to fan the *same* entry out to
   every worker you need **per-worker groups**, not a field a single shared group
   would read once. A field cannot create per-worker groups, so it does not solve
-  broadcast at all. (This design instead uses plain `XREAD`, which fans out
-  without any group — but a payload field still could not express the address.)
+  broadcast at all. (This design instead derives one group per worker from the
+  consumer name — but a payload field could not express the address either.)
 - On MQTT, per-worker addressing needs per-worker *topics*; a field on a shared
   subscription would still require filtering after receipt, and the broker would
   deliver every control message to every worker regardless of target.
@@ -192,56 +203,89 @@ broadcast or refuse".
 
 ## 4. Valkey design
 
-### 4.1 Read model: `XREAD`, not `XREADGROUP`
+### 4.1 Read model: `XREADGROUP ">"` in a per-worker group
 
-Control streams are read with plain **`XREAD`** and an **in-memory last-seen
-entry id**. No consumer group, no PEL, no lease, no local cursor file.
+Both control streams are read with **`XREADGROUP ... ">"`**, like the data
+stream, in a consumer group named after the worker's resolved consumer name
+plus `CONTROL_GROUP_SUFFIX` (`":control"`, `valkey/config.py`):
+`scietex:{service}:{instance_id}:control` with the default `consumer_name`.
 
-Why not `XREADGROUP`:
+The group — not an in-memory cursor — is the read position, and the server
+persists it. That is the v6.3.0 fix for the v5 model, which read with plain
+`XREAD` from a cursor seeded at the stream tail on the first poll: a command
+published between worker startup and that first poll sat *before* the seeded
+position and was skipped without a trace, leaving the submitter's task `queued`
+forever with no error and no log line. A group created at `0-0` has no such
+window — the entry is delivered on the next read however late that read
+happens.
 
-- A consumer group exists to give **competing consumers** exactly-once delivery
-  of a shared stream. Control needs the opposite: the directed stream has one
-  intended reader, and the broadcast stream must fan out to **every** worker.
-  `XREADGROUP ">"` delivers each entry to exactly one consumer, so a shared
-  group cannot fan out at all.
-- Per-worker groups would solve fan-out but reintroduce server-side per-worker
-  state (one group per `instance_id`) and its cleanup lifecycle.
-- A group also **replays** everything since its last-delivered id, which is
-  exactly the stale-command problem: a broadcast published while the worker was
-  down must not be replayed.
+Why a group per worker rather than one shared group:
 
-`XREAD` with a tail-seek gives the required semantics with zero server state.
+- The directed stream has exactly one intended reader, so its group is just a
+  durable position, created at `0-0`.
+- The broadcast stream must fan out to **every** worker. `XREADGROUP ">"` hands
+  each entry to exactly one consumer *within a group*, so the group must be
+  per-worker: every worker's group receives every entry once.
+- The name is derived from `consumer_name`, not from the stream, precisely
+  because the broadcast stream is service-scoped: a stream-derived name would
+  be identical for every worker and the groups would compete instead of
+  fanning out. One derived name serves both lanes, giving one group per worker
+  with two positions.
 
-### 4.2 Startup position: seek to the tail
+Delivery is **at-least-once at the read**: an entry stays in the group's
+pending list until `XACK`. Nothing ever reads that pending list back — there is
+no `XAUTOCLAIM` and no recovery pass over a control stream (§4.7) — so a
+failure abandons the command rather than retrying it. The pending entry is the
+durable trace of the abandoned command and is counted at shutdown (§4.5).
 
-On startup the read position is the **stream tail**, not a persisted cursor.
-Every control command published while the worker was down is **skipped** —
-stale commands are structurally impossible to replay.
+### 4.2 Startup position: `0-0` directed, `$` broadcast
 
-The tail is resolved once to a concrete entry id (`XINFO STREAM`'s
-`last-generated-id`, or `0-0` when the stream does not exist yet) rather than
-left as the literal `$`. `XREAD` re-resolves `$` to the live tail on every
-call, so a `$` cursor would skip any command published between polls — the
-cursor must pin a fixed position to advance from.
+The two lanes start at different positions, and the difference is a decision,
+not an accident:
 
-| Event | Read position |
-|---|---|
-| Worker startup | resolved tail — skip everything published while down |
-| Running | advance from the in-memory last-seen id |
-| Restart | resolved tail again — stale commands dropped |
+| Lane | Group created at | Consequence |
+|---|---|---|
+| Directed `scietex:{service}:control:{instance_id}` | `0-0` | every entry in the stream is delivered, including one published before the first poll |
+| Broadcast `scietex:{service}:control` | `$` (current tail) | entries from a previous boot are never replayed |
 
-This applies to **both** the directed and the broadcast stream. A directed
-`task:cancel` published while the target worker is restarting is therefore
-dropped; that is intended, because the task it targets died with the worker.
+- **Directed starts at the beginning** because the stream is addressed to this
+  instance alone: everything in it was published for this worker. A command
+  that arrives while the worker is still starting up is exactly the case the v5
+  tail-seek lost, and it is a common one — a client resolves the owner from the
+  registry, sees the worker, and cancels on it while the worker is finishing
+  `initialize()`.
+- **Broadcast starts at the tail** because the stream outlives the worker.
+  Replaying it would re-run commands from a previous boot against a fresh
+  process: a replayed `worker:stop` would stop a worker that had just been
+  started, and a replayed `worker:restart` would restart it again. Losing one
+  broadcast is recoverable — the next `config:apply` or startup reload converges
+  (§3.3) — while replaying one executes a stale intent. So the trade is
+  explicit: **at-most-once per worker on broadcast, never a stale replay.**
+- Group creation is **idempotent across restarts**: `BUSYGROUP` is caught and
+  logged at `WARNING`, the existing position is kept, and only an error other
+  than `BUSYGROUP` fails startup. A worker restarting in-process on the same
+  `consumer_name` therefore resumes its broadcast group where it left off
+  instead of resetting it to the tail.
 
-The last-seen id is held **in memory only**. `XREAD ... BLOCK` already resumes
-within a session, so no local file is needed.
+A group created at `$` on a stream that does not exist yet resolves to `0-0`,
+which is why `StreamGroupOptions(make_stream=True)` is correct for both lanes.
+
+A directed `task:cancel` published while the target worker is down is
+therefore dropped: the worker that comes back has a new `instance_id`, so it
+reads a new (empty) stream at `0-0`, and the old stream is either deleted or
+expiring. That is intended — the task it targets died with the worker.
+
+Nothing is stored client-side: no cursor file, no resume token. The position
+lives only in the server's group state.
 
 ### 4.3 Retention: `MAXLEN` + owner-refreshed TTL
 
-Because `XREAD` never acks, entries are not removed by consumption. Retention
-mirrors the heartbeat model (`valkey/worker.py:390-394`): **self-expiring state,
-refreshed by the owner's own activity**, not a cleanup job.
+Because the group acks what it has handled, a completed control entry does not
+stay in the stream. What `MAXLEN` and the TTL bound is the residue: commands
+that were read but never acknowledged, and entries written while a consumer is
+gone. Retention mirrors the heartbeat model (`valkey/worker.py:390-394`):
+**self-expiring state, refreshed by the owner's own activity**, not a cleanup
+job.
 
 | Stream | `MAXLEN` | TTL | Refresh |
 |---|---|---|---|
@@ -258,8 +302,11 @@ refreshed by the owner's own activity**, not a cleanup job.
 - The **broadcast** stream has no single owner to refresh a TTL, so it has none.
   It is service-scoped and long-lived by design; `MAXLEN` bounds it.
 
-Net: no groups, no leases, no reconciler, no local cursor, and no unbounded
-growth. Every piece of state is either bounded (`MAXLEN`) or self-expiring (TTL).
+Net: one group per lane on the server (a position plus a pending list that is
+counted and never drained), no leases, no reconciler, and no unbounded growth.
+Every piece of state is bounded (`MAXLEN`), removed by `XACK`+`XDEL`, or
+self-expiring (TTL). `cleanup()` additionally drops this worker's consumer from
+the directed group (`XGROUP DELCONSUMER`) before deleting the stream.
 
 ### 4.4 Reading the control streams
 
@@ -268,22 +315,23 @@ addition to the data read:
 
 1. Flush the data deferred buffer, recover once, read the data stream
    (**unchanged**, `XREADGROUP`, block 1000 ms).
-2. Read the **directed** stream with `XREAD` from the in-memory cursor
-   (non-blocking).
-3. Read the **broadcast** stream with `XREAD` from the in-memory cursor
-   (non-blocking).
+2. Read the **directed** stream with `XREADGROUP ">"` in this worker's control
+   group (non-blocking).
+3. Read the **broadcast** stream with `XREADGROUP ">"` in the same group and
+   with its own deferred buffer (non-blocking).
 
 Each decoded `TaskData` is enqueued via `sink.enqueue_control_task`, so anything
 read from a control stream is dispatched against the control registry regardless
 of its task type (`valkey/transport.py:351`). Return `True` if any channel
 enqueued.
 
-Control reads are **non-blocking** (`block=0`) and run **sequentially after** the
-data read in the existing `task_queue_manager` loop. Data keeps its 1000 ms
-block; control is polled every iteration. This avoids coupling data latency to
-the control read and needs **no new manager** — `XREAD ... BLOCK` is an `await`,
-so it never blocks the event loop, and the existing data read already proves the
-pattern.
+Control reads are **non-blocking** — `BLOCK` is omitted entirely
+(`block_ms=None`; a literal `0` would mean "block forever" to the server) — and
+run **sequentially after** the data read in the existing `task_queue_manager`
+loop. Data keeps its 1000 ms block; control is polled every iteration. This
+avoids coupling data latency to the control read and needs **no new manager** —
+a blocking read is an `await`, so it never blocks the event loop, and the
+existing data read already proves the pattern.
 
 A control entry the sink rejects (control lane full) is held in a bounded
 `_control_deferred` buffer and retried on the next poll, mirroring the data
@@ -299,11 +347,20 @@ which means:
 
 - `refresh_leases` (`valkey/transport.py:359-366`) iterates only data entries —
   control entries are never leased.
-- `ack` (`valkey/transport.py:305-343`) first tries
-  `_control_entry_ids.pop(task_id)`; if present it `XDEL`s the recorded entry on
-  the recorded stream, writes the terminal status (with `instance_id`), and
-  returns — **no `XACK` (no group), no lease delete**. Otherwise it takes the
+- `ack` (`valkey/transport.py`) first tries `_control_entry_ids.pop(task_id)`;
+  if present it `XACK`s the recorded entry in the worker's control group and
+  then `XDEL`s it on the recorded stream, writes the terminal status (with
+  `instance_id`), and returns — **no lease delete**. Otherwise it takes the
   existing data path.
+- `XACK` + `XDEL` happen **only when the handler's result is not an error**. An
+  error result leaves the entry pending and in the stream, and logs a `WARNING`.
+  Nothing reclaims it, so that entry is the only durable evidence that the
+  command was delivered and abandoned; a later command is unaffected, because
+  the read position already moved past the failed entry. This is the
+  at-most-once *effect* of the directed lane (§4.6) — a pending entry is a
+  tombstone, not a retry queue.
+- At shutdown `cleanup()` logs a `WARNING` per lane when `XPENDING` reports a
+  non-zero count, because an abandoned command is otherwise invisible.
 - `on_drain` (`valkey/transport.py:349-357`) deletes the lease for data only; a
   drained control entry needs no lease release.
 - `on_started` (`valkey/transport.py:297-303`) writes the running status (with
@@ -313,14 +370,36 @@ which means:
 
 The lease (`valkey/lease.py`) exists to stop two replicas in the **same** data
 consumer group from double-processing a recovered pending entry (AR-060). The
-control plane has no such race: there is no group and no recovery, so no two
-workers ever contend for the same control entry. Control entries need no lease.
+control plane has no such race: its groups are per-worker and nothing recovers a
+pending entry, so no two workers ever contend for the same control entry.
+Control entries need no lease.
+
+The guarantee the two lanes actually give differs, and the difference is a
+decision:
+
+- **Directed: at-least-once delivery, at-most-once effect.** The read is
+  at-least-once in the group sense — the entry is not removed until `XACK` — but
+  the *effect* is abandoned on failure: an error result is never retried, never
+  reclaimed, never redelivered. A directed command therefore runs zero times (if
+  the worker dies before reading it) or exactly once. It must not be described as
+  at-least-once delivery overall: the pending entry records that the command was
+  *seen*, not that it will be *finished*. Nor is retrying it meaningful — it is
+  addressed to one `instance_id`, and that process is the only one that could
+  retry it.
+- **Broadcast: at-most-once per worker.** The group is created at `$` at
+  startup, so a command is delivered to each worker at most once and nothing
+  from a previous boot is replayed (§4.2). A worker that dies between reading a
+  broadcast and acking it leaves the entry pending, and it is not redelivered —
+  the alternative, replaying a `worker:stop` from a previous boot, is worse.
 
 ### 4.7 No recovery, no retry
 
-- `recover_pending_tasks` (`valkey/transport.py:189-275`) is **unchanged** — it
-  recovers the data stream only. Control has no PEL to recover (no group), and
-  tail-seek means a restart intentionally drops anything missed.
+- `recover_pending_tasks` (`valkey/transport.py`) is **unchanged** — it recovers
+  the data stream only, via `XAUTOCLAIM` + leases. Control entries do sit on a
+  pending list, but no `XAUTOCLAIM` ever runs over a control stream: a restart
+  either gets a new directed stream (`instance_id` is per-process) or resumes
+  the broadcast group at its advanced position, so there is no consumer that
+  both could and should pick a control pending entry back up.
 - **Control commands are never retried.** `requeue` (`valkey/transport.py:277-295`)
   detects a control task id in `_control_entry_ids` and returns without
   re-`XADD`ing. The framework's retry budget is a data-plane concept; a control
@@ -336,6 +415,52 @@ data lane to reach a control command (`valkey/transport.py:104-108`). After the
 split, control is on its own streams and its own read, so a data backlog cannot
 delay a control read at the transport layer. The only remaining interaction is
 in-process (§6), which is deliberate.
+
+### 4.9 Sharp edge: a missing control group presents as a reconnect loop
+
+`ValkeyTransport` treats **any** exception from a stream read as a transport
+failure: `_read_control_stream` (`valkey/transport.py`) catches it, reports to
+`TransportHealth`, and awaits `TransportHealth.recover()` — the transport's single
+reconnect path. `NOGROUP` — "No such consumer group" — is one of those
+exceptions. Since both control lanes now require a group, a group that was never
+created does not surface as a clear configuration error. It surfaces as a
+**reconnect loop**.
+
+The loop is easy to misread as a network problem: the worker connects, the
+DEBUG line `Failed to fetch/parse control task from Valkey stream: ... NOGROUP
+No such consumer group ...` appears on every poll, and the connection cycles
+without converging. Data reads can still succeed between reconnects — the data
+group does exist, it is created on a separate path — which makes the loop look
+intermittent rather than structural.
+
+Reachable ways to get there:
+
+- a subclass or wrapper that overrides `initialize()` without calling
+  `ValkeyWorker.initialize()`, so `_create_control_groups` never runs;
+- a `ValkeyTransport` constructed directly (embedder, test) against a stream
+  whose group was never created;
+- `XGROUP DESTROY` / `DEL` on a control stream under a running worker;
+- a failover to a replica that never saw the `XGROUP CREATE` (groups are not
+  replicated state in the general case).
+
+What to check, in order:
+
+1. `XINFO GROUPS scietex:{service}:control:{instance_id}` and
+   `XINFO GROUPS scietex:{service}:control` — both must contain
+   `<consumer_name>:control`.
+2. The startup INFO line `directed control consumer group ready: group=...
+   consumer=... last-delivered-id=...` (and its `broadcast` twin): its absence
+   means `_create_control_groups` never ran or failed.
+3. A `WARNING` that group creation failed with something other than
+   `BUSYGROUP`. That path returns `False` from `initialize()`, so a worker in
+   that state never becomes ready — but a supervisor that keeps restarting it
+   will look like the loop above.
+4. Whether the process reimplements `initialize()` or wraps `connect()`.
+
+Behaviour is deliberately **unchanged** in v6.3.0. Mapping `NOGROUP` to a
+distinct, non-retryable startup failure is a transport-health change with real
+trade-offs — a `NOGROUP` that follows a failover *should* reconnect and retry —
+and it is left as future work rather than folded into this release.
 
 ---
 
@@ -405,8 +530,9 @@ A `task:cancel` is published to `scietex/{service}/control/{instance_id}`;
 a `config:*` command to `scietex/{service}/control`. Because the messages are
 not retained, the MQTT control plane is only meaningful while a worker is
 subscribed; a command published while a worker is offline is not replayed from
-the broker. This is intentional and matches the Valkey tail-seek (§4.2): control
-is event-only, and a stale command must not be replayed.
+the broker. This is intentional and matches the Valkey broadcast lane, whose
+group starts at the tail (§4.2): control is event-only, and a stale command must
+not be replayed.
 
 ---
 
@@ -501,8 +627,17 @@ construction, like `log_stream_name` / `config_key`
 
 `control_stream_maxlen` bounds both control streams (`XADD ... MAXLEN ~ N`). The
 directed stream's TTL is `active_ttl` — the same value that bounds the heartbeat
-key — refreshed on the heartbeat tick (§4.3). There are no group names to derive:
-control uses no consumer groups.
+key — refreshed on the heartbeat tick (§4.3).
+
+The **group name is not a config field**: it is derived as
+`f"{consumer_name}{CONTROL_GROUP_SUFFIX}"` with `CONTROL_GROUP_SUFFIX = ":control"`
+(`valkey/config.py`), giving `scietex:{service}:{instance_id}:control` by
+default. The derivation is on the consumer rather than the stream so that each
+worker's **broadcast** group is distinct (§4.1); consequently `consumer_name`
+must keep `{instance_id}`, or two workers would share one broadcast group and
+split the fan-out instead of each receiving every command. The suffix is the
+only part that is fixed, so a deployment that customizes `consumer_name` still
+gets one group per worker.
 
 ### 8.2 `MqttWorkerConfig` (`mqtt/config.py:137-155`)
 
@@ -552,12 +687,14 @@ shims.
   broker to a reconnect; the control inbox is in-memory and per-process, so a
   command already received is held only until the drain picks it up and is not
   recovered after a crash, and commands missed while offline are never replayed.
-- **Cleanup:** no new keys accumulate. Control entries are bounded by
-  `MAXLEN ~ control_stream_maxlen` on every `XADD`; the directed stream carries a
-  TTL (`active_ttl`) refreshed on the heartbeat tick, so a departed worker's
-  directed stream expires on its own, exactly like its heartbeat key. The
-  broadcast stream is service-scoped and bounded by `MAXLEN`. There are no
-  consumer groups, so there is no group residue to reconcile. The control inbox
+- **Cleanup:** control entries are bounded by `MAXLEN ~ control_stream_maxlen`
+  on every `XADD` and removed by `XACK`+`XDEL` once handled; the directed stream
+  carries a TTL (`active_ttl`) refreshed on the heartbeat tick, so a departed
+  worker's directed stream expires on its own, exactly like its heartbeat key.
+  The broadcast stream is service-scoped and bounded by `MAXLEN`. Group residue
+  is bounded on the directed lane (`cleanup()` runs `XGROUP DELCONSUMER` before
+  deleting the stream) and deliberately retained on the broadcast lane, so a
+  restart resumes instead of replaying; see the risk in §10.7. The control inbox
   is in-memory, so no control database file accumulates either.
 - **Removed transport code:** the type-based scan-past-backpressure branches in
   `ValkeyTransport.fetch`/`recover_pending_tasks` and
@@ -592,10 +729,21 @@ shims.
    Two workers sharing an `instance_id` would collide. The registry already
    assumes uniqueness (`client/__init__.py:19`); state the invariant explicitly
    in the control-plane docs.
-6. **Directed commands do not survive a restart.** Tail-seek means a directed
-   command published while the target worker is down is dropped. Intended for
-   `task:cancel` (the target died with the worker); revisit if a future directed
-   command must be durable.
+6. **Directed commands do not survive a restart.** A directed command published
+   while the target worker is down is dropped: the restarting process has a new
+   `instance_id`, so a new stream, and the old one is deleted or expiring. Its
+   group starting at `0-0` recovers commands published before the *first read*,
+   not before *startup*. Intended for `task:cancel` (the target died with the
+   worker); revisit if a future directed command must be durable.
+7. **Broadcast group residue.** Each worker lifetime leaves one consumer group
+   on the service-scoped broadcast stream (`<consumer_name>:control`). Leaving it
+   is what lets an in-process restart resume instead of replaying, but because
+   `instance_id` is per-process, a process restart creates a *new* group and the
+   old one is never reused. Groups are a few bytes of stream metadata and the
+   service stream is not otherwise trimmed, so this is a slow, structural
+   accumulation proportional to worker restarts. Reaping a dead group requires a
+   registry sweep (`XGROUP DELCONSUMER` + `XGROUP DESTROY` for a consumer whose
+   `instance_id` is known gone); not attempted in v6.3.0.
 
 ---
 
@@ -623,17 +771,20 @@ Ordered so each step is independently verifiable. `W` = WHERE, `Y` = WHY,
    `control_qos`. `V:` config unit tests, `ruff`/`ty`.
 4. **Valkey directed control intake.** `W:` `valkey/worker.py:203-225`,
    `valkey/transport.py`. `Y:` deliver directed control off the data path.
-   `H:` add `_control_entry_ids` and an in-memory directed cursor seeded to `$`
-   at startup; read the directed stream with `XREAD` (non-blocking) in `fetch`;
-   bounded `_control_deferred`; branch `ack`/`on_started`/`on_drain`/`requeue`
-   on control ownership; no lease for control. `V:` unit test with a
+   `H:` add `_control_entry_ids`; create the directed control group at `0-0`
+   (`make_stream=True`, tolerate `BUSYGROUP`) in `initialize()`; read the
+   directed stream with `XREADGROUP ">"` in that group (non-blocking) in
+   `fetch`; bounded `_control_deferred`; branch `ack`/`on_started`/`on_drain`/
+   `requeue` on control ownership; no lease for control. `V:` unit test with a
    `DummyClient` that `XADD`s a `task:cancel` to the directed stream and asserts
-   enqueue → ack → `XDEL` on that stream with no lease key; a second test asserts
-   an entry published before startup is skipped.
+   enqueue → ack → `XACK`+`XDEL` on that stream with no lease key; a second test
+   publishes before the first read and asserts the entry is still delivered
+   (`tests/valkey/test_control_consumer_groups.py`).
 5. **Valkey broadcast fan-out.** `W:` `valkey/transport.py`, `valkey/worker.py`.
-   `Y:` fan config commands to every worker. `H:` read the broadcast stream with
-   `XREAD` from a `$`-seeded in-memory cursor. `V:` two simulated workers with
-   distinct `instance_id` each read the same broadcast entry.
+   `Y:` fan config commands to every worker. `H:` create a per-worker group on
+   the broadcast stream at `$` and read it with `XREADGROUP ">"`. `V:` two
+   simulated workers with distinct `instance_id` each read the same broadcast
+   entry.
 6. **Valkey retention + requeue semantics.** `W:` `valkey/transport.py:189-295`,
    `valkey/worker.py` heartbeat. `Y:` bounded, self-expiring control state and no
    control retry. `H:` `XADD ... MAXLEN ~ control_stream_maxlen` on both control
@@ -680,9 +831,9 @@ Ordered so each step is independently verifiable. `W` = WHERE, `Y` = WHY,
 12. **Docs + scope note.** `W:` `AGENTS.md:50`, `docs/remote_config.md:87`,
     `docs/ROADMAP.md:36-55`, `docs/architecture/*`.
     `Y:` the single-worker limitation is lifted. `H:` document the two addresses
-    per transport, the control-never-retried rule, the tail-seek/retention model,
-    and remove the D0 boundary language. `V:` re-read each edited doc against
-    §2/§9.
+    per transport, the control-never-retried rule, the consumer-group/retention
+    model, and remove the D0 boundary language. `V:` re-read each edited doc
+    against §2/§9.
 
 ---
 
@@ -701,11 +852,14 @@ Ordered so each step is independently verifiable. `W` = WHERE, `Y` = WHY,
    `control_broadcast_topic`, `control_qos`; validate `control_qos`; resolve in
    `mqtt/worker.py:193-203`.
 4. **Valkey transport** — `valkey/transport.py`: add `_control_entry_ids` +
-   bounded `_control_deferred` + `$`-seeded in-memory cursors; read directed and
-   broadcast streams with `XREAD` in `fetch`; `XADD ... MAXLEN ~ N` on publish;
-   refresh the directed TTL in `heartbeat()`; branch `ack`/`on_started`/
-   `on_drain`/`requeue` on control ownership; no lease for control; remove the
-   type-based scan-past-backpressure branches.
+   bounded `_control_deferred` / `_broadcast_deferred`; create one control group
+   per worker (`{consumer_name}:control`, directed at `0-0`, broadcast at `$`) in
+   `initialize()`; read both control streams with `XREADGROUP ">"` in `fetch`;
+   `XADD ... MAXLEN ~ N` on publish; refresh the directed TTL in `heartbeat()`;
+   branch `ack`/`on_started`/`on_drain`/`requeue` on control ownership;
+   `XACK`+`XDEL` control entries only on a non-error result; drop the directed
+   consumer on shutdown; no lease for control; remove the type-based
+   scan-past-backpressure branches.
 5. **MQTT worker/transport** — `mqtt/worker.py`: build the in-memory
    `_control_inbox`, route control topics in `_handle_message:695`,
    subscribe `_control_topic` /

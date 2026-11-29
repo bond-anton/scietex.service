@@ -222,20 +222,24 @@ to `scietex/{service}/control/{instance_id}` or `scietex/{service}/control`
 tracking record's `TaskStatus.instance_id` (`scietex:{service}:task:{id}`) or the
 MQTT retained owner marker `scietex/{service}/tasks/{task_id}/owner`.
 
-**Processing:** the worker reads its control channel with plain `XREAD` + a
-`$`-seeded in-memory cursor (Valkey; no consumer group) or a subscription
-(MQTT), and routes the decoded `TaskData` into the dedicated control lane
-(`TaskProcessor.__control_queue`, `enqueue_control_task`), which is not counted
-against `max_concurrent_tasks` — the lane has its own concurrency ceiling
-(`DEFAULT_CONTROL_CONCURRENCY = 4`). Lane routing is channel-driven, not
+**Processing:** the worker reads its control channel with `XREADGROUP ">"` in
+one consumer group per worker — `<consumer_name>:control`, created in
+`initialize()`, the directed stream at `0-0` and the broadcast stream at `$` —
+or a subscription (MQTT), and routes the decoded `TaskData` into the dedicated
+control lane (`TaskProcessor.__control_queue`, `enqueue_control_task`), which is
+not counted against `max_concurrent_tasks` — the lane has its own concurrency
+ceiling (`DEFAULT_CONTROL_CONCURRENCY = 4`). Lane routing is channel-driven, not
 type-driven: a handler declares `control: ClassVar[bool]` and is filed in the
 control or data registry accordingly.
 
 **Destination:** the matching control handler runs and returns a `TaskResult`
-whose `payload` is the msgpack-encoded response struct. Control is never
-retried: a publish failure is raised so the submitter learns the command was
-not sent, and a command published while a worker is down is skipped, not
-replayed.
+whose `payload` is the msgpack-encoded response struct. A control entry is
+`XACK`ed and `XDEL`ed only after a non-error result; an error leaves it pending,
+and nothing reclaims a control pending entry. Control is never retried: a
+publish failure is raised so the submitter learns the command was not sent, and
+a command published while a worker is down is not replayed — the broadcast
+group starts at the tail, and a departing instance's directed stream is deleted
+or expires.
 
 ## F10. Worker watcher (client view over heartbeats)
 

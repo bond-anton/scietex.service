@@ -113,7 +113,9 @@ colon-separated for Valkey, slash-separated for MQTT.
 > (`direct`/`broadcast`/`resolve_owner`). The durable desired state is shared, so
 > a worker that misses a broadcast still converges on its own next
 > startup/reload. Control is never retried, and a command published while a
-> worker is down is skipped rather than replayed.
+> worker is down is not replayed: Valkey reads each control lane in a per-worker
+> consumer group (the broadcast group starts at the stream tail), and a departed
+> instance's directed stream is deleted or expires.
 
 ### Read semantics (`ConfigSource.load`)
 

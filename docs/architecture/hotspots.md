@@ -28,7 +28,7 @@ are flagged. Entries resolved by the AR-003..AR-040 refactors are marked
 | H16 | Resolved | AR-022 — structured error taxonomy fields on `TaskResult` |
 | H17 | Resolved | AR-033 — single-exit-task guard (`BasicWorker._request_exit`) |
 | H18 | Resolved | AR-070 — removed unused `name` param from `LoggingLifecycle.register_logger_handler` |
-| H19 | Open | Control plane is at-most-once (skip, not replay) |
+| H19 | Open | Control plane is at-most-once in effect (never replayed) |
 | H20 | Open | Worker-watcher discovery is a fixed SCAN/topic contract |
 | H21 | Open | Durable MQTT inbox is a transitional cross-process store |
 
@@ -305,21 +305,26 @@ raises). The optional `name` lets the same class be registered under several
 distinct keys, e.g. to split one class's task types across instances via
 name-derived `supported_tasks`.
 
-## H19. Control plane is at-most-once (skip, not replay)
+## H19. Control plane is at-most-once in effect (never replayed)
 
 - **Location:** the `TaskProcessor` control lane (`__control_queue` /
-  `enqueue_control_task`); `ValkeyTransport` control reading (`XREAD` +
-  `$`-seeded in-memory cursor, no consumer group); the `ControlPublisher`
-  raise-on-failure surface.
+  `enqueue_control_task`); `ValkeyTransport` control reading (`XREADGROUP ">"`
+  in a per-worker group `<consumer_name>:control`; the directed group created at
+  `0-0`, the broadcast group at `$`); the `ControlPublisher` raise-on-failure
+  surface.
 - **What:** control commands (`task:cancel`, `worker:*`, `config:*`) travel on a
-  dedicated lane separate from the data plane. Valkey reads its control stream
-  with plain `XREAD` from a `$`-seeded cursor, so a command published while a
-  worker is down is skipped, not replayed; a publish failure is raised, never
-  retried.
-- **Why significant:** control has no delivery guarantee — a command directed at
-  a down or not-yet-listening worker is silently lost, and the submitter must
-  treat `direct`/`broadcast` as fire-and-forget, resolving a task's current
-  owner via `resolve_owner` before addressing a `task:cancel`.
+  dedicated lane separate from the data plane. Valkey reads each control stream
+  in a consumer group, so a command published before the worker's first poll is
+  still delivered — but the groups are per-worker and nothing reclaims a control
+  pending entry: an entry is `XACK`+`XDEL`ed only after a non-error result, and a
+  failed one stays pending as a tombstone. The broadcast group starts at the
+  stream tail, so a command published while a worker is down is skipped, not
+  replayed; a publish failure is raised, never retried.
+- **Why significant:** control has no retryable delivery guarantee — a directed
+  command whose handler fails is abandoned, a broadcast command missed while a
+  worker is down is lost, and the submitter must treat `direct`/`broadcast` as
+  fire-and-forget, resolving a task's current owner via `resolve_owner` before
+  addressing a `task:cancel`.
 
 ## H20. Worker-watcher discovery is a fixed SCAN/topic contract
 

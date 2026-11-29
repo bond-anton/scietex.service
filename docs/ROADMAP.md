@@ -4,6 +4,56 @@ Planned work for future major versions. Items here are **not** committed to a
 release date; they are tracked so architectural decisions made in earlier
 versions are not lost. Each entry cites the review finding that motivated it.
 
+## v6.3.0 — Control lanes read through durable consumer groups
+
+**Motivation:** the v5.0.0 control plane read both Valkey control streams with
+plain `XREAD` from an in-memory cursor **seeded from the stream tail at the first
+read**. A command published in the window between a worker starting and its first
+poll sat before the seeded position, so it was silently skipped: the submitter's
+task stayed `queued` forever, with no error, no log line, and no way to tell the
+command from one that had never been sent. The window is exactly when a client is
+most likely to address a worker — it appears in the registry as soon as it
+publishes its heartbeat, which happens before the intake loop settles.
+
+**Decision (v6.3.0):** read both control lanes like the task lane, with
+`XREADGROUP ">"` in a consumer group, so the **server** holds the read position.
+
+- One group per worker, named `f"{consumer_name}{CONTROL_GROUP_SUFFIX}"` with
+  `CONTROL_GROUP_SUFFIX = ":control"`. The suffix is on the *consumer*, not the
+  stream, because the broadcast stream is service-scoped: a stream-derived name
+  would be identical for every worker and the workers would then compete for
+  broadcast entries instead of each receiving every one. `consumer_name` must
+  therefore keep `{instance_id}`; no public config key is added.
+- Both groups are created in `initialize()`, before the first read and before
+  readiness, with `make_stream=True`; `BUSYGROUP` is tolerated (the existing
+  position is kept) and logged at `WARNING`, and any other creation error fails
+  startup. One INFO line per lane records group, consumer and
+  `last-delivered-id`.
+- **Directed** group starts at `0-0`: everything in that per-instance stream was
+  addressed to this worker, including a command published before the first poll.
+  An entry is `XACK`ed (then `XDEL`ed) only after a non-error handler result; a
+  crash mid-handler leaves it pending, and nothing reclaims a control pending
+  entry (`XAUTOCLAIM` remains data-only). So the directed lane is
+  *at-least-once delivery, at-most-once effect* — the effect is abandoned on
+  failure, exactly as before.
+- **Broadcast** group starts at `$`: a previous boot's commands are never
+  replayed. Replay is worse than loss here — a replayed `worker:stop` would stop
+  a worker that had just been started. Broadcast is *at-most-once per worker*.
+- Shutdown `XGROUP DELCONSUMER`s the directed lane and deletes the directed
+  stream; the broadcast group is left in place so an in-process restart resumes
+  rather than replays. A non-zero pending count per lane is logged at `WARNING`.
+
+**Known sharp edge (documented, not fixed):** the transport maps every stream-read
+error, `NOGROUP` included, to a connection failure and reconnects. A control
+group that was never created therefore presents as a reconnect loop (DEBUG
+`Failed to fetch/parse control task from Valkey stream: ... NOGROUP ...` on every
+poll) instead of a clear configuration error. Check `XINFO GROUPS` on both control
+streams and the startup `... control consumer group ready: group=...` line.
+
+**Status: implemented** (v6.3.0). See
+[docs/design/control_plane.md](design/control_plane.md) §4.1, §4.2, §4.9 and
+[docs/control_plane.md](control_plane.md).
+
 ## v6.1.0 — Core settings in the heartbeat
 
 **Motivation:** the API and UI need to display a worker's *effective* core
@@ -113,6 +163,12 @@ owner marker `scietex/{service}/tasks/{task_id}/owner`. The MQTT inbox is
 partitioned into data and control lanes so a saturated data lane cannot delay a
 control command; the data lane is the durable store, while the control lane is
 in-memory and per-process. The single-worker scope boundary (D0) is lifted.
+
+> **Read model superseded (v6.3.0).** The `XREAD` + `$`-seeded in-memory cursor
+> described above lost any command published between worker startup and the first
+> poll. Both control lanes now read with `XREADGROUP ">"` in a per-worker group —
+> see the v6.3.0 entry. The addressing, producer surface and retention model in
+> this entry are unchanged.
 
 **Status: implemented** (v5.0.0). Reference: AR-123.
 
