@@ -30,7 +30,10 @@ def mqtt_address() -> tuple[str, int]:
     """The ``(host, port)`` of the broker under test, or skip when unset."""
     host = os.environ.get(MQTT_HOST_ENV)
     if not host:
-        pytest.skip(f"{MQTT_HOST_ENV} not set; skipping MQTT integration tests")
+        pytest.skip(
+            f"{MQTT_HOST_ENV} not set: the live MQTT integration contour was SKIPPED, not passed. "
+            f"Run it with SCIETEX_TEST_MQTT_HOST=localhost pytest tests/mqtt/integration"
+        )
     return host, int(os.environ.get(MQTT_PORT_ENV, "1883"))
 
 

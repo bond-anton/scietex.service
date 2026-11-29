@@ -41,7 +41,10 @@ def valkey_address() -> tuple[str, int]:
     """The ``(host, port)`` of the server under test, or skip when unset."""
     raw = os.environ.get(VALKEY_URL_ENV)
     if not raw:
-        pytest.skip(f"{VALKEY_URL_ENV} not set; skipping Valkey integration tests")
+        pytest.skip(
+            f"{VALKEY_URL_ENV} not set: the live Valkey integration contour was SKIPPED, not passed. "
+            f"Run it with SCIETEX_TEST_VALKEY_URL=localhost:6379 pytest tests/valkey/integration"
+        )
     return _parse_address(raw)
 
 

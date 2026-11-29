@@ -42,7 +42,9 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.pytest.ini_options]
-addopts = "--capture=no"
+# -ra keeps skip reasons in the short summary: a skipped integration contour
+# must never look like a pass in the tail of a run.
+addopts = "--capture=no -ra"
 pythonpath = ["src"]
 
 [tool.setuptools.dynamic]

@@ -189,6 +189,7 @@ is created.
   - `SCIETEX_TEST_MQTT_HOST` / `SCIETEX_TEST_MQTT_PORT` (default 1883)
 - Run them with: `SCIETEX_TEST_VALKEY_URL=localhost:6379 SCIETEX_TEST_MQTT_HOST=localhost pytest tests/`
 - CI runs both tiers via the `redis` and `mosquitto` service containers in `.github/workflows/python-package.yml`.
+- A skipped integration tier is **not** a green run: `-ra` prints the skip reason in every summary, and a "N passed, M skipped" tail says nothing about the tier that did not execute. Report which env-gated contours actually ran.
 - The mocked unit tests remain the primary coverage; the integration tier is additive, never a replacement.
 
 ## Quirks & Gotchas
