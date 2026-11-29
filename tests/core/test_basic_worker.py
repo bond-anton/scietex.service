@@ -4,6 +4,7 @@ import asyncio
 import logging
 
 import pytest
+from scietex.logging import AsyncLoggingHandler
 
 from scietex.service.basic_worker import BasicWorker, ServiceStatus
 from scietex.service.config import WorkerConfig
@@ -361,6 +362,16 @@ async def test_cancelled_startup_after_managers_start_unwinds_them():
         await asyncio.sleep(0.01)
 
     assert worker.state is ServiceStatus.STOPPED
+
+    # Startup acquired the async logging handlers before it was cancelled, and a
+    # force-stopped worker has no stop()/exit() path that would release them.
+    # Stop them here: a console-handler task left running into the event-loop
+    # teardown can hang pytest forever on Python 3.10, where asyncio.wait_for
+    # may swallow a cancellation delivered at its timeout, so the loop gathers a
+    # task that never finishes.
+    for handler in worker.logger.handlers:
+        if isinstance(handler, AsyncLoggingHandler):
+            await handler.stop_logging(timeout=5.0)
 
 
 def test_active_ttl_derives_from_interval_with_margin():
