@@ -21,12 +21,10 @@ from ..task_handler.wire import decode_task_envelope, decode_task_envelope_versi
 from ..transport import RecoverableTransport, TaskSink
 from ._glide import (
     ClientProvider,
-    GlideClient,
     GlideConnectionError,
     GlideTimeoutError,
     RequestError,
     StreamReadGroupOptions,
-    StreamReadOptions,
 )
 from .config import DEFAULT_CLAIM_MIN_IDLE_MS, ValkeyWorkerConfig
 from .lease import TaskLeaseManager
@@ -62,6 +60,7 @@ class ValkeyTransport(RecoverableTransport):
         entry_ids: dict[UUID, str | bytes],
         control_stream_name: str,
         control_broadcast_stream_name: str,
+        control_group_name: str,
         control_entry_ids: dict[UUID, tuple[str, str | bytes]],
         logger: logging.Logger,
     ) -> None:
@@ -77,6 +76,7 @@ class ValkeyTransport(RecoverableTransport):
         self._entry_ids = entry_ids
         self._control_stream_name = control_stream_name
         self._control_broadcast_stream_name = control_broadcast_stream_name
+        self._control_group_name = control_group_name
         self._control_entry_ids = control_entry_ids
         self._logger = logger
 
@@ -95,28 +95,22 @@ class ValkeyTransport(RecoverableTransport):
         # cannot grow it without bound.
         self._deferred: deque[tuple[UUID, TaskData, str | bytes]] = deque()
 
-        # Bounded buffer for directed control entries read via XREAD but not yet
-        # enqueued because the control lane was full. Plain XREAD never re-reads
-        # a consumed entry (the in-memory cursor has moved past it), so a
-        # rejected entry must be held here or it is dropped. The third element
-        # is the entry id; the stream is always ``_control_stream_name`` for the
-        # directed path. Flushed before each control read and capped by the same
-        # stop-on-reject discipline as ``_deferred``.
+        # Bounded buffer for directed control entries delivered by XREADGROUP
+        # but not yet enqueued because the control lane was full. The delivery
+        # has already advanced the group position, so the entry is only held in
+        # this worker's pending list; a rejected entry must be kept here or it is
+        # dropped. The third element is the entry id; the stream is always
+        # ``_control_stream_name`` for the directed path. Flushed before each
+        # control read and capped by the same stop-on-reject discipline as
+        # ``_deferred``.
         self._control_deferred: deque[tuple[UUID, TaskData, str | bytes]] = deque()
 
-        # In-memory last-seen id for the directed control stream (AR-123 §4.2).
-        # ``None`` means "not yet seeded": the first read passes ``$`` (the
-        # stream tail), so a command published before startup is skipped. After
-        # each read it advances to the last entry id returned; it is never
-        # persisted, matching the event-only, no-recovery control contract.
-        self._control_cursor: str | bytes | None = None
-
         # The broadcast stream is service-scoped and read by every worker, so it
-        # needs its own cursor and deferred buffer independent of the directed
-        # stream: a worker's position on one must never affect the other, and a
+        # needs its own deferred buffer independent of the directed stream: a
         # full directed lane must not block broadcast delivery (AR-123 §4.4).
+        # Each worker reads it in its own control group, so fan-out is preserved
+        # while the position stays durable per worker.
         self._broadcast_deferred: deque[tuple[UUID, TaskData, str | bytes]] = deque()
-        self._broadcast_cursor: str | bytes | None = None
 
     async def fetch(self, sink: TaskSink) -> bool:
         """Fetch new tasks from the Valkey task stream and enqueue them.
@@ -139,10 +133,10 @@ class ValkeyTransport(RecoverableTransport):
         on successful enqueue.
 
         After the data read, the directed and broadcast control streams are
-        polled with plain ``XREAD`` (non-blocking) and any deferred control
-        entries are flushed first (AR-123 §4.4). Control is read every poll even
-        when the data lane is full or backpressured, so a saturated data plane
-        cannot delay control delivery.
+        polled with ``XREADGROUP ">"`` (non-blocking) in this worker's control
+        group, and any deferred control entries are flushed first (AR-123
+        §4.4). Control is read every poll even when the data lane is full or
+        backpressured, so a saturated data plane cannot delay control delivery.
 
         Returns:
             ``True`` if at least one task was enqueued (from recovery, the
@@ -269,93 +263,66 @@ class ValkeyTransport(RecoverableTransport):
 
     async def _read_control(self, sink: TaskSink) -> bool:
         """Read the directed control stream (AR-123 §4.4)."""
-        enqueued, self._control_cursor = await self._read_control_stream(
-            sink,
-            stream_name=self._control_stream_name,
-            cursor=self._control_cursor,
-            deferred=self._control_deferred,
+        return await self._read_control_stream(
+            sink, stream_name=self._control_stream_name, deferred=self._control_deferred
         )
-        return enqueued
 
     async def _read_broadcast(self, sink: TaskSink) -> bool:
         """Read the service-scoped broadcast control stream (AR-123 §4.4)."""
-        enqueued, self._broadcast_cursor = await self._read_control_stream(
-            sink,
-            stream_name=self._control_broadcast_stream_name,
-            cursor=self._broadcast_cursor,
-            deferred=self._broadcast_deferred,
+        return await self._read_control_stream(
+            sink, stream_name=self._control_broadcast_stream_name, deferred=self._broadcast_deferred
         )
-        return enqueued
-
-    async def _resolve_stream_tail(self, client: GlideClient, stream_name: str) -> str | bytes:
-        """Resolve the ``$`` seed to a concrete entry id for a control stream.
-
-        ``XREAD`` treats ``$`` as "the stream tail at read time", so a cursor
-        left as the literal ``$`` would re-resolve on every poll and skip any
-        command published between polls. Pinning the tail once, at startup,
-        gives the cursor a fixed position to advance from. A stream that does
-        not exist yet has no tail, so the cursor starts at ``0-0`` and the
-        first published command is read normally.
-        """
-        try:
-            info = await client.xinfo_stream(stream_name)
-        except RequestError:
-            return "0-0"
-        last_id = info.get(b"last-generated-id") if isinstance(info, dict) else None
-        return last_id if isinstance(last_id, (str, bytes)) else "0-0"
 
     async def _read_control_stream(
         self,
         sink: TaskSink,
         *,
         stream_name: str,
-        cursor: str | bytes | None,
         deferred: deque[tuple[UUID, TaskData, str | bytes]],
-    ) -> tuple[bool, str | bytes | None]:
-        """Read one control stream with plain ``XREAD`` (AR-123 §4.4).
+    ) -> bool:
+        """Read one control stream with ``XREADGROUP ">"`` (AR-123 §4.4).
 
-        Control uses no consumer group, so the read is ``XREAD`` with an
-        in-memory cursor rather than ``XREADGROUP``. The cursor is seeded from
-        the stream tail on the first read, so any command published before
-        startup is skipped (§4.2); each subsequent read advances it to the last
-        entry id returned. The read is non-blocking: ``block_ms`` is left
-        ``None`` so no ``BLOCK`` argument is sent, and an empty stream returns
-        immediately. It runs every poll after the data read, never delaying
-        data latency.
+        Both control streams are read in this worker's own consumer group, which
+        the worker creates at startup. The group position, not an in-memory
+        cursor, decides where the next read resumes, so a command published
+        before the first poll is still delivered (the directed group starts at
+        ``0-0``). The read is non-blocking: ``block_ms`` is left ``None`` so no
+        ``BLOCK`` argument is sent, and an empty stream returns immediately. It
+        runs every poll after the data read, never delaying data latency.
+
+        Delivery adds each entry to the group's pending list. The entry is
+        ``XACK``ed only when its handler completes without an error (see
+        :meth:`ack`), so a crash before that leaves it pending rather than
+        silently acknowledged. There is no recovery pass: control commands are
+        events, never retried or redelivered.
 
         Each decoded ``TaskData`` is enqueued via ``sink.enqueue_control_task``,
         so anything read from a control stream is dispatched against the control
         registry regardless of its task type. A rejected entry (control lane
-        full) is held in the stream's bounded ``deferred`` buffer and retried
-        next poll; the cursor still advances past it so it is not re-read. No
-        lease is written (§4.6).
-
-        The explicit ``cursor`` parameter and ``(enqueued, cursor)`` return keep
-        the directed and broadcast streams independent without attribute-name
-        strings, so one stream's position can never advance the other's.
+        full) is still delivered and pending, so it is held in the stream's
+        bounded ``deferred`` buffer and retried next poll. No lease is written
+        (§4.6).
 
         Returns:
-            ``(enqueued, new_cursor)``: whether a control command was enqueued,
-            and the cursor to resume from on the next read.
+            Whether a control command was enqueued.
         """
         client = self._client_provider()
         if client is None:
-            return False, cursor
+            return False
         enqueued = False
         try:
-            if cursor is None:
-                cursor = await self._resolve_stream_tail(client, stream_name)
             # block_ms=None omits BLOCK entirely (non-blocking). block_ms=0
             # would emit "BLOCK 0", which the server reads as "block forever",
             # parking the connection whenever the stream is empty.
-            res = await client.xread({stream_name: cursor}, StreamReadOptions(block_ms=None))
+            res = await client.xreadgroup(
+                {stream_name: ">"},
+                self._control_group_name,
+                self._consumer_name,
+                StreamReadGroupOptions(count=self._config.task_fetch_batch_size, block_ms=None),
+            )
             if res:
                 for _stream, entries in res.items():
                     for entry_id, pairs in entries.items():
-                        # Advance the cursor before deciding the entry's fate: a
-                        # deferred entry must never be re-read from the stream,
-                        # because the deferred buffer owns its retry.
-                        cursor = entry_id
                         if pairs is None:
                             continue
                         for field, payload_bytes in pairs:
@@ -379,13 +346,13 @@ class ValkeyTransport(RecoverableTransport):
                                 # poll, preserving order by stopping this poll's read.
                                 deferred.append((uuid, task_data, entry_id))
                                 self._logger.log(logging.DEBUG, "Control queue full; deferring task %s", uuid)
-                                return enqueued, cursor
+                                return enqueued
         except (GlideConnectionError, RequestError, GlideTimeoutError) as exc:
             self._logger.debug("Failed to fetch/parse control task from Valkey stream: %s", exc)
             self._health.report_failure(exc)
             await self._health.recover()
-            return False, cursor
-        return enqueued, cursor
+            return False
+        return enqueued
 
     async def recover_pending_tasks(self, sink: TaskSink) -> tuple[bool, bool]:
         """Re-enqueue stream entries left pending by a previous run.
@@ -534,10 +501,12 @@ class ValkeyTransport(RecoverableTransport):
         when the task was cancelled before producing a result.
 
         A control entry (in the control ownership map) takes a separate path:
-        it is ``XDEL``'d from its group-less control stream and a terminal
-        record is always written — no ``XACK`` (no group), no lease delete, and
-        no retryable-error early return, because control commands are never
-        retried (AR-123 §4.5/§4.7).
+        it is ``XACK``ed in the worker's control group only when the handler
+        did not fail, then ``XDEL``'d, and a terminal record is written — no
+        lease delete, and no retryable-error early return, because control
+        commands are never retried (AR-123 §4.5/§4.7). An error result leaves
+        the entry pending (no ``XACK``, no ``XDEL``): the command is abandoned,
+        and the pending entry is the only durable trace of the failure.
         """
         task_id = task_data_id(task_data)
         control = self._control_entry_ids.pop(task_id, None)
@@ -545,10 +514,20 @@ class ValkeyTransport(RecoverableTransport):
             stream_name, entry_id = control
             client = self._client_provider()
             if client is not None:
-                try:
-                    await client.xdel(stream_name, [entry_id])
-                except Exception as exc:
-                    self._logger.log(logging.ERROR, "Failed to delete control entry for task %s: %s", task_id, exc)
+                if task_result is not None and task_result.status == "error":
+                    self._logger.log(
+                        logging.WARNING,
+                        "Control task %s failed; leaving entry %s pending: %s",
+                        task_id,
+                        entry_id,
+                        task_result.error,
+                    )
+                else:
+                    try:
+                        await client.xack(stream_name, self._control_group_name, [entry_id])
+                        await client.xdel(stream_name, [entry_id])
+                    except Exception as exc:
+                        self._logger.log(logging.ERROR, "Failed to acknowledge control task %s: %s", task_id, exc)
             await self._status.record_terminal(task_id, task_data, task_result, cancel_reason)
             return
         # The retry copy is a NEW stream entry with the same task id; the old

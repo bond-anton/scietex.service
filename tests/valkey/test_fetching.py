@@ -9,10 +9,11 @@ from scietex.service import ValkeyWorker
 from scietex.service.task_handler import TASK_CANCEL_TASK_NAME
 from scietex.service.task_handler.schemas import TaskData
 from scietex.service.task_handler.wire import encode_task_envelope
-from scietex.service.valkey._glide import ExpirySet, ExpiryType
+from scietex.service.valkey._glide import ExpirySet, ExpiryType, StreamGroupOptions
 from scietex.service.valkey.config import ValkeyConfig, ValkeyWorkerConfig
+from scietex.service.valkey.transport import TASK_FIELD
 
-from ._helpers import DummyClient, FakeHandler, _entry
+from ._helpers import DummyClient, FakeHandler, _entry, _SharedStreams
 
 
 @pytest.mark.asyncio
@@ -193,8 +194,8 @@ async def test_fetch_tasks_defers_then_flushes_when_room():
 @pytest.mark.asyncio
 async def test_fetch_tasks_stops_reading_when_deferred_full():
     """With the deferred buffer at task_fetch_batch_size, fetch returns without
-    issuing a new XREADGROUP so unprocessable entries cannot accumulate without
-    bound."""
+    issuing a new data-stream XREADGROUP so unprocessable entries cannot
+    accumulate without bound. The control lanes are still polled (AR-123 §4.4)."""
     client = DummyClient(xreadgroup_result=None)
     worker = ValkeyWorker(
         ValkeyWorkerConfig(
@@ -217,7 +218,9 @@ async def test_fetch_tasks_stops_reading_when_deferred_full():
     enqueued = await worker.fetch_tasks()
 
     assert enqueued is False
-    assert client.xreadgroup_calls == [], "fetch must not XREADGROUP while the deferred buffer is full"
+    assert all(worker._task_stream_name not in call[0] for call in client.xreadgroup_calls), (
+        "fetch must not read the data stream while the deferred buffer is full"
+    )
     assert len(worker._transport._deferred) == 2
 
 
@@ -228,18 +231,22 @@ async def test_fetch_tasks_delivers_control_when_data_full():
     lease (control entries are never leased)."""
     data_id = UUID("11111111-1111-1111-1111-111111111111")
     control_id = UUID("22222222-2222-2222-2222-222222222222")
-    data_payload = encode_task_envelope(TaskData(task_id=str(data_id), task="dummy", payload=b"{}"))
-    control_payload = encode_task_envelope(TaskData(task_id=str(control_id), task=TASK_CANCEL_TASK_NAME))
-    # The data entry arrives on the XREADGROUP task stream; the control command
-    # arrives on the directed control stream via the plain XREAD poll (the first
-    # of the two control reads; the broadcast read returns nothing).
-    client = DummyClient(
-        xreadgroup_result=_entry(b"1-0", data_payload),
-        xread_results=[_entry(b"1-0", control_payload), None],
-    )
+    data_task = TaskData(task_id=str(data_id), task="dummy", payload=b"{}")
+    control_task = TaskData(task_id=str(control_id), task=TASK_CANCEL_TASK_NAME)
+    backend = _SharedStreams()
+    client = DummyClient(streams=backend)
     worker = ValkeyWorker(ValkeyWorkerConfig(queue_size=1, max_concurrent_tasks=1, valkey_config=ValkeyConfig()))
     worker._client = client
     worker._transport.recovered = True  # skip recovery; exercise the read paths only
+    await client.xgroup_create(
+        worker._task_stream_name,
+        worker._task_group_name,
+        "0-0",
+        StreamGroupOptions(make_stream=True),
+    )
+    assert await worker._create_control_groups(client) is True
+    backend.xadd(worker._task_stream_name, [(TASK_FIELD, encode_task_envelope(data_task))])
+    backend.xadd(worker._control_stream_name, [(TASK_FIELD, encode_task_envelope(control_task))])
     filler = UUID("99999999-9999-9999-9999-999999999999")
     assert worker.enqueue_task(TaskData(task_id=str(filler), task="dummy", payload=b"{}")) is True
 
@@ -248,6 +255,7 @@ async def test_fetch_tasks_delivers_control_when_data_full():
     assert enqueued is True
     assert not worker.control_queue_empty(), "control task must be delivered despite a full data lane"
     assert control_id in worker._control_entry_ids
+    assert worker._control_entry_ids[control_id][0] == worker._control_stream_name
     assert data_id not in worker._task_entry_ids
     assert len(worker._transport._deferred) == 1
     assert client.sets == [], "deferred data and control entries write no lease"

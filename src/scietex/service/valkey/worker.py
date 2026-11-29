@@ -9,7 +9,7 @@ Requires the optional ``valkey-glide`` dependency.
 
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from typing import ClassVar, Literal, cast
 from uuid import UUID
@@ -33,6 +33,7 @@ from ._glide import (
     StreamGroupOptions,
 )
 from .config import (
+    CONTROL_GROUP_SUFFIX,
     DEFAULT_TASK_TRACKING_TTL,
     ValkeyConfig,
     ValkeyWorkerConfig,
@@ -138,6 +139,9 @@ class ValkeyWorker(TransportWorker):
                 stream name, with ``{service}`` and ``{instance_id}`` substituted.
             _control_broadcast_stream_name (str): Resolved service-scoped
                 broadcast control stream name, with ``{service}`` substituted.
+            _control_group_name (str): Consumer group both control streams are
+                read in, derived from the resolved consumer name plus
+                ``CONTROL_GROUP_SUFFIX``.
             _task_stream_name (str): Resolved Valkey stream name for task
                 entries, with ``{service}`` substituted.
             _task_group_name (str): Resolved consumer group name for task
@@ -195,6 +199,11 @@ class ValkeyWorker(TransportWorker):
         self._task_stream_name = cfg.task_stream_name.format(service=self.service_name)
         self._task_group_name = cfg.task_group_name.format(service=self.service_name)
         self._consumer_name = cfg.consumer_name.format(service=self.service_name, instance_id=self.instance_id)
+        # Both control streams are read in this worker's own group. Deriving the
+        # group from the consumer (not the stream) keeps the broadcast group
+        # per-worker, so every worker still receives every broadcast entry
+        # instead of the workers competing for it under one shared group.
+        self._control_group_name = f"{self._consumer_name}{CONTROL_GROUP_SUFFIX}"
         # No registry Set: the heartbeat keys are the enumeration index. A
         # client SCANs ``scietex:{service}:*:status`` and reads each entry's
         # ``ttl``, so a crashed replica's key expires on its own instead of
@@ -254,6 +263,7 @@ class ValkeyWorker(TransportWorker):
             entry_ids=self._task_entry_ids,
             control_stream_name=self._control_stream_name,
             control_broadcast_stream_name=self._control_broadcast_stream_name,
+            control_group_name=self._control_group_name,
             control_entry_ids=self._control_entry_ids,
             logger=self.logger,
         )
@@ -460,10 +470,12 @@ class ValkeyWorker(TransportWorker):
         """Initialize the worker and prepare the Valkey task stream.
 
         Calls the parent ``TaskProcessor.initialize()`` to start
-        registered task handlers, then connects to Valkey and creates
-        the consumer group for the task stream (with ``make_stream=True``).
-        A pre-existing group (``BUSYGROUP``) is ignored; any other group
-        creation error fails initialization.
+        registered task handlers, then connects to Valkey and creates the
+        consumer groups for the task stream and both control streams (each
+        with ``make_stream=True``). A pre-existing group (``BUSYGROUP``) is
+        ignored; any other group creation error fails initialization. Control
+        groups are created here, before the first :meth:`fetch`, so no command
+        published between startup and the first poll can be skipped.
 
         After a successful connect, the durable-key config source is attached
         and the local ``config.yml`` snapshot and remote envelope are applied
@@ -508,7 +520,105 @@ class ValkeyWorker(TransportWorker):
             if "BUSYGROUP" not in str(exc):
                 self.logger.error("Failed to create consumer group %s: %s", self._task_group_name, exc)
                 return False
+        return await self._create_control_groups(client)
+
+    async def _create_control_groups(self, client: GlideClient) -> bool:
+        """Create (or adopt) the consumer groups for both control lanes.
+
+        The directed stream is read from ``0-0``: it is addressed to this
+        instance alone, so every entry it holds was published for this worker
+        and none may be skipped. The broadcast stream is read from ``$``: it is
+        service-scoped and long-lived, so replaying everything since a previous
+        boot would re-run stale commands (a replayed ``worker:stop`` is worse
+        than a dropped one), while commands published after this point are
+        delivered normally.
+
+        ``BUSYGROUP`` is tolerated — the group already exists (e.g. the worker
+        was restarted in-process) and its position is preserved — but any other
+        creation error fails startup, so a worker never advertises readiness
+        with a control lane that cannot be read.
+
+        Returns:
+            ``True`` when both groups are ready.
+        """
+        directed_ok = await self._ensure_control_group(
+            client,
+            lane="directed",
+            stream_name=self._control_stream_name,
+            start_id="0-0",
+        )
+        broadcast_ok = await self._ensure_control_group(
+            client,
+            lane="broadcast",
+            stream_name=self._control_broadcast_stream_name,
+            start_id="$",
+        )
+        return directed_ok and broadcast_ok
+
+    async def _ensure_control_group(
+        self,
+        client: GlideClient,
+        *,
+        lane: str,
+        stream_name: str,
+        start_id: str,
+    ) -> bool:
+        """Create one control group and log its position, tolerating ``BUSYGROUP``."""
+        try:
+            await client.xgroup_create(
+                stream_name,
+                self._control_group_name,
+                start_id,
+                StreamGroupOptions(make_stream=True),
+            )
+        except RequestError as exc:
+            if "BUSYGROUP" not in str(exc):
+                self.logger.error(
+                    "Failed to create %s control consumer group %s: %s",
+                    lane,
+                    self._control_group_name,
+                    exc,
+                )
+                return False
+            self.logger.warning(
+                "%s control consumer group %s already exists; keeping its position",
+                lane,
+                self._control_group_name,
+            )
+        await self._log_control_group_position(client, lane=lane, stream_name=stream_name)
         return True
+
+    async def _log_control_group_position(
+        self,
+        client: GlideClient,
+        *,
+        lane: str,
+        stream_name: str,
+    ) -> None:
+        """Log the group's ``last-delivered-id`` once, at startup (best-effort)."""
+        position: str | bytes | None = None
+        try:
+            groups = await client.xinfo_groups(stream_name)
+        except (GlideConnectionError, RequestError, GlideTimeoutError) as exc:
+            self.logger.warning(
+                "Failed to read %s control consumer group %s position: %s",
+                lane,
+                self._control_group_name,
+                exc,
+            )
+            return
+        for group in groups or []:
+            name = group.get(b"name") if isinstance(group, Mapping) else None
+            if name in (self._control_group_name, self._control_group_name.encode()):
+                position = group.get(b"last-delivered-id")
+                break
+        self.logger.info(
+            "%s control consumer group ready: group=%s consumer=%s last-delivered-id=%s",
+            lane,
+            self._control_group_name,
+            self._consumer_name,
+            position.decode() if isinstance(position, bytes) else position or "unknown",
+        )
 
     async def _read_remote_outcome(self) -> ConfigApplyOutcome:
         """Read and apply the durable-key config envelope (design §5).
@@ -553,6 +663,25 @@ class ValkeyWorker(TransportWorker):
         # key. Best-effort: a failed delete must never fail shutdown.
         client = self.client
         if client is not None:
+            await self._log_control_pending(client)
+            # Drop this worker's consumer from the directed group before the
+            # stream goes; the group itself dies with the stream. The broadcast
+            # group is left untouched: it lives on the service-scoped stream, and
+            # a restart of this instance must resume from its position rather
+            # than replay commands it has already seen.
+            try:
+                await client.xgroup_del_consumer(
+                    self._control_stream_name,
+                    self._control_group_name,
+                    self._consumer_name,
+                )
+            except (GlideConnectionError, RequestError, GlideTimeoutError) as exc:
+                self.logger.log(
+                    logging.WARNING,
+                    "Failed to drop directed control consumer %s: %s",
+                    self._consumer_name,
+                    exc,
+                )
             try:
                 await client.delete([self._log_stream_name, self._control_stream_name])
             except (GlideConnectionError, RequestError, GlideTimeoutError) as exc:
@@ -562,6 +691,32 @@ class ValkeyWorker(TransportWorker):
                     exc,
                 )
         await self.disconnect()
+
+    async def _log_control_pending(self, client: GlideClient) -> None:
+        """Log a non-zero pending-entry count per control lane at shutdown.
+
+        Pending entries are commands this worker read but never acknowledged
+        (a handler failure, or a crash-free shutdown while one was still
+        deferred). They are not redelivered — control is never reclaimed — so
+        the count is the only trace that a command was abandoned.
+        """
+        for lane, stream_name in (
+            ("directed", self._control_stream_name),
+            ("broadcast", self._control_broadcast_stream_name),
+        ):
+            try:
+                summary = await client.xpending(stream_name, self._control_group_name)
+            except (GlideConnectionError, RequestError, GlideTimeoutError):
+                continue
+            count = summary[0] if summary else 0
+            if isinstance(count, int) and count > 0:
+                self.logger.log(
+                    logging.WARNING,
+                    "%s control lane shut down with %d pending entries (group=%s)",
+                    lane,
+                    count,
+                    self._control_group_name,
+                )
 
     async def _register_instance(self) -> None:
         """Publish an ``active`` heartbeat so the instance is discoverable.

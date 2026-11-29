@@ -19,10 +19,9 @@ Sharing model (approach (a)): a ``_SharedStreams`` backend is injected into two
 per-worker ``DummyClient`` instances. Each worker keeps its own client (so the
 existing per-worker fakes and their recording attributes stay intact), but the
 stream and key state they read is one shared object, making the stream name the
-only routing decision, exactly as on a real broker. ``$`` is treated as the
-stream start so a publish-then-read test is deterministic; tail-seek staleness
-(design §4.2) is orthogonal to the routing gap and covered by the transport unit
-tests.
+only routing decision, exactly as on a real broker. Both workers create their
+control consumer groups at startup, so a command published after startup is
+delivered without any cursor-seeding workaround.
 """
 
 import asyncio
@@ -46,7 +45,7 @@ from scietex.service.task_handler.schemas import (
     TaskStatus,
     TaskTimeout,
 )
-from scietex.service.valkey._glide import GlideClient
+from scietex.service.valkey._glide import GlideClient, RequestError, StreamGroupOptions
 from scietex.service.valkey.config import ValkeyConfig, ValkeyWorkerConfig
 from scietex.service.valkey.control import ValkeyControlPublisher
 
@@ -55,14 +54,32 @@ from ._helpers import DummyClient, _SharedStreams
 _SERVICE = "svc"
 
 
-def _make_worker(backend: _SharedStreams) -> tuple[ValkeyWorker, DummyClient]:
-    """Build a ValkeyWorker whose client reads/writes the shared backend."""
+async def _make_worker(backend: _SharedStreams) -> tuple[ValkeyWorker, DummyClient]:
+    """Build a ValkeyWorker whose client reads/writes the shared backend.
+
+    The control groups are created through the same startup helper
+    ``initialize()`` uses, so the reads below run against real group state.
+    """
     client = DummyClient(streams=backend)
     worker = ValkeyWorker(ValkeyWorkerConfig(service_name=_SERVICE, valkey_config=ValkeyConfig()))
     worker._client = client
-    # Skip startup recovery: the fake backend has no consumer-group pending list,
-    # and XAUTOCLAIM on the canned client would return None.
+    # Skip startup recovery: the fake backend's data-lane XAUTOCLAIM result is
+    # the client's canned ``None``, not a recoverable pending list.
     worker._transport.recovered = True
+    # The data-lane group must exist too: an XREADGROUP on a missing group
+    # raises NOGROUP, which the transport treats as a connection failure and
+    # "recovers" by reconnecting a real client over the fake. The second worker
+    # shares the service-scoped group with the first, so BUSYGROUP is expected.
+    try:
+        await client.xgroup_create(
+            worker._task_stream_name,
+            worker._task_group_name,
+            "0-0",
+            StreamGroupOptions(make_stream=True),
+        )
+    except RequestError as exc:
+        assert "BUSYGROUP" in str(exc)
+    assert await worker._create_control_groups(client) is True
     return worker, client
 
 
@@ -143,8 +160,8 @@ async def test_directed_cancel_crosses_workers():
     """A directed ``cancel_task`` reaches A's control lane and cancels A's
     running task; B, reading the same backend, never sees the command."""
     backend = _SharedStreams()
-    worker_a, _client_a = _make_worker(backend)
-    worker_b, _client_b = _make_worker(backend)
+    worker_a, _client_a = await _make_worker(backend)
+    worker_b, _client_b = await _make_worker(backend)
     publisher = _publisher(DummyClient(streams=backend))
 
     data_id = uuid4()
@@ -162,9 +179,6 @@ async def test_directed_cancel_crosses_workers():
     assert not tracker.worker_task.done()
 
     # Publish the directed cancel to A's stream and drive A's control intake.
-    # Seed A's cursor at the stream tail first: the first read resolves the
-    # tail, so a command published earlier would be skipped (AR-123 §4.2).
-    assert await worker_a._transport.fetch(worker_a) is False
     await publisher.direct(worker_a.instance_id, _cancel_task(uuid4(), data_id))
     assert await worker_a._transport.fetch(worker_a) is True
     await worker_a._executor.run_once()
@@ -183,16 +197,11 @@ async def test_broadcast_reaches_both_workers():
     """A broadcast ``config:apply`` is read from the shared broadcast stream by
     both workers and recorded against the broadcast stream name."""
     backend = _SharedStreams()
-    worker_a, _client_a = _make_worker(backend)
-    worker_b, _client_b = _make_worker(backend)
+    worker_a, _client_a = await _make_worker(backend)
+    worker_b, _client_b = await _make_worker(backend)
     publisher = _publisher(DummyClient(streams=backend))
 
     config_id = uuid4()
-    # Seed both cursors at the stream tail before publishing: the first read
-    # resolves the tail, so a command published earlier would be skipped by
-    # design (AR-123 §4.2).
-    assert await worker_a._transport.fetch(worker_a) is False
-    assert await worker_b._transport.fetch(worker_b) is False
     await publisher.broadcast(_config_apply_task(config_id))
 
     assert await worker_a._transport.fetch(worker_a) is True

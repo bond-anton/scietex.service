@@ -17,9 +17,32 @@ from scietex.service.valkey.config import ValkeyConfig, ValkeyWorkerConfig
 from scietex.service.valkey.transport import TASK_FIELD
 
 
+def _is_control_stream(stream_name) -> bool:
+    """Whether ``stream_name`` is one of the two control-stream layouts.
+
+    Data streams end in ``:tasks``; both control lanes contain ``:control``
+    (the broadcast stream ends with it, the directed stream embeds it before
+    the instance id).
+    """
+    name = stream_name.decode() if isinstance(stream_name, bytes) else stream_name
+    return name.endswith(":control") or ":control:" in name
+
+
 def _entry_id_gt(a: bytes, b: bytes) -> bool:
     """Compare two ``N-0`` entry ids numerically, ignoring the ``-0`` suffix."""
     return int(a.split(b"-")[0]) > int(b.split(b"-")[0])
+
+
+class _GroupState:
+    """One consumer group on one stream: its position and per-consumer PEL."""
+
+    def __init__(self, last_id: bytes) -> None:
+        self.last_id = last_id
+        # consumer name -> {entry id: None} (the PEL; the value is unused)
+        self.pending: dict[str, dict[bytes, None]] = {}
+
+    def pending_ids(self) -> list[bytes]:
+        return [entry_id for consumer in self.pending.values() for entry_id in consumer]
 
 
 class _SharedStreams:
@@ -32,20 +55,21 @@ class _SharedStreams:
 
     - Streams: each name maps to an ordered list of ``(entry_id, payload)``
       pairs. ``xadd`` appends with a per-stream monotonically increasing id
-      (``b"{n}-0"``); ``xread`` returns the entries after the given cursor. A
-      directed command therefore lands in one worker's stream and is invisible
-      to the other, while a broadcast lands in a stream both workers read.
+      (``b"{n}-0"``). A directed command therefore lands in one worker's stream
+      and is invisible to the other, while a broadcast lands in a stream both
+      workers read.
+    - Consumer groups: a group is keyed by ``(stream, group)`` and tracks a
+      ``last-delivered-id`` plus a per-consumer pending list, the way
+      ``XREADGROUP ">"`` / ``XACK`` / ``XPENDING`` behave on a real server.
+      Each worker reads the broadcast stream in its own group, so both groups
+      see the same entry (fan-out) while each keeps its own position.
     - Keys: a ``str -> bytes`` map backing ``get``/``put``, so ``resolve_owner``
       reads the same tracking record a worker (or the test) wrote.
-
-    ``xinfo_stream`` reports the last entry id, so the transport's first read
-    seeds its cursor from the real tail rather than the literal ``$``. Tests
-    that publish before the first read therefore seed the cursor first (an
-    empty ``fetch``), matching the design's skip-before-startup rule (§4.2).
     """
 
     def __init__(self) -> None:
         self._streams: dict[str, list[tuple[bytes, bytes]]] = {}
+        self._groups: dict[str, dict[str, _GroupState]] = {}
         self._keys: dict[str, bytes] = {}
 
     def xadd(self, stream_name: str, pairs: list[tuple[bytes, bytes]]) -> bytes:
@@ -60,9 +84,8 @@ class _SharedStreams:
         """Return the entries after each stream's cursor, or ``None`` if none.
 
         Emits the same ``{stream: {entry_id: [[TASK_FIELD, payload]]}}`` shape
-        ``ValkeyTransport._read_control_stream`` consumes. ``0-0`` reads from
-        the stream start (the transport's seed for a stream that did not exist
-        at startup); a bytes cursor is a previously-returned entry id.
+        the transport consumes. ``0-0`` reads from the stream start; a bytes
+        cursor is a previously-returned entry id.
         """
         result: dict[str, dict[bytes, list[list[bytes]]]] = {}
         for stream_name, cursor in streams.items():
@@ -77,6 +100,113 @@ class _SharedStreams:
                 result[stream_name] = {entry_id: [[TASK_FIELD, payload]] for entry_id, payload in visible}
         return result or None
 
+    def xgroup_create(self, stream_name, group_name, group_id, options=None) -> str:
+        """Create ``group_name`` on ``stream_name``; mirror ``BUSYGROUP``/``NOGROUP``.
+
+        A ``$`` start id resolves to the stream's current tail (or ``0-0`` when
+        the stream is empty), exactly like the server, so a group created after
+        a publish does not see it.
+        """
+        if stream_name in self._groups and group_name in self._groups[stream_name]:
+            raise RequestError("BUSYGROUP Consumer Group name already exists")
+        entries = self._streams.get(stream_name)
+        if entries is None:
+            if not getattr(options, "make_stream", False):
+                raise RequestError("no such key")
+            entries = self._streams.setdefault(stream_name, [])
+        if group_id == "$":
+            last_id = entries[-1][0] if entries else b"0-0"
+        elif isinstance(group_id, bytes):
+            last_id = group_id
+        else:
+            last_id = str(group_id).encode()
+        self._groups.setdefault(stream_name, {})[group_name] = _GroupState(last_id)
+        return "OK"
+
+    def xreadgroup(self, streams, group_name, consumer_name, options=None) -> dict | None:
+        """Deliver new entries after the group position and add them to the PEL."""
+        result: dict[str, dict[bytes, list[list[bytes]]]] = {}
+        for stream_name, cursor in streams.items():
+            if cursor != ">":
+                raise RequestError("only '>' reads are supported by the fake")
+            group = self._groups.get(stream_name, {}).get(group_name)
+            if group is None:
+                raise RequestError(f"NOGROUP No such consumer group '{group_name}'")
+            stored = self._streams.get(stream_name, [])
+            visible = [entry for entry in stored if _entry_id_gt(entry[0], group.last_id)]
+            count = getattr(options, "count", None)
+            if count is not None:
+                visible = visible[:count]
+            if not visible:
+                continue
+            group.last_id = visible[-1][0]
+            pending = group.pending.setdefault(consumer_name, {})
+            result[stream_name] = {}
+            for entry_id, payload in visible:
+                pending[entry_id] = None
+                result[stream_name][entry_id] = [[TASK_FIELD, payload]]
+        return result or None
+
+    def xack(self, stream_name, group_name, ids) -> int:
+        group = self._groups.get(stream_name, {}).get(group_name)
+        if group is None:
+            raise RequestError(f"NOGROUP No such consumer group '{group_name}'")
+        removed = 0
+        for consumer in group.pending.values():
+            for entry_id in ids:
+                if entry_id in consumer:
+                    del consumer[entry_id]
+                    removed += 1
+        return removed
+
+    def xpending(self, stream_name, group_name):
+        group = self._groups.get(stream_name, {}).get(group_name)
+        if group is None:
+            raise RequestError(f"NOGROUP No such consumer group '{group_name}'")
+        pending = sorted(group.pending_ids())
+        if not pending:
+            return [0, None, None, None]
+        consumers = [[name.encode(), len(ids)] for name, ids in group.pending.items() if ids]
+        return [len(pending), pending[0], pending[-1], consumers]
+
+    def xgroup_del_consumer(self, stream_name, group_name, consumer_name) -> int:
+        group = self._groups.get(stream_name, {}).get(group_name)
+        if group is None:
+            raise RequestError(f"NOGROUP No such consumer group '{group_name}'")
+        return len(group.pending.pop(consumer_name, {}))
+
+    def xinfo_groups(self, stream_name) -> list[dict]:
+        groups = self._groups.get(stream_name)
+        if groups is None:
+            raise RequestError("no such key")
+        return [
+            {
+                b"name": name.encode(),
+                b"last-delivered-id": state.last_id,
+                b"pending": len(state.pending_ids()),
+                b"consumers": len([ids for ids in state.pending.values() if ids]),
+            }
+            for name, state in groups.items()
+        ]
+
+    def xdel(self, stream_name, ids) -> int:
+        entries = self._streams.get(stream_name)
+        if entries is None:
+            return 0
+        remaining = [entry for entry in entries if entry[0] not in ids]
+        removed = len(entries) - len(remaining)
+        self._streams[stream_name] = remaining
+        return removed
+
+    def group_position(self, stream_name, group_name) -> bytes | None:
+        """Return a group's ``last-delivered-id``, for test assertions."""
+        group = self._groups.get(stream_name, {}).get(group_name)
+        return group.last_id if group is not None else None
+
+    def entry_ids(self, stream_name) -> list[bytes]:
+        """Return the stream's entry ids in order, for test assertions."""
+        return [entry_id for entry_id, _payload in self._streams.get(stream_name, [])]
+
     def get(self, key: str) -> bytes | None:
         """Return the stored value for ``key``, or ``None`` when absent."""
         return self._keys.get(key)
@@ -89,7 +219,7 @@ class _SharedStreams:
         """Return the stream's ``last-generated-id``, or raise for a missing stream.
 
         Mirrors the real server: ``XINFO STREAM`` on an absent key raises
-        ``RequestError``, which the transport maps to a ``0-0`` cursor seed.
+        ``RequestError``.
         """
         stored = self._streams.get(stream_name)
         if not stored:
@@ -118,6 +248,8 @@ class DummyClient:
         xread_results=None,
         xread_error=None,
         xinfo_stream_result=None,
+        xinfo_groups_result=None,
+        xpending_result=None,
         expire_error=None,
         streams=None,
     ):
@@ -143,6 +275,11 @@ class DummyClient:
         # Canned XINFO STREAM reply for the cursor-seed read. Tests that do not
         # set it get ``None``, which the transport maps to a ``0-0`` seed.
         self.xinfo_stream_result = xinfo_stream_result
+        # Canned XINFO GROUPS reply used by the startup position log; the shared
+        # backend answers from its own group state when one is attached.
+        self.xinfo_groups_result = xinfo_groups_result if xinfo_groups_result is not None else []
+        # Canned XPENDING reply used by the shutdown pending-count log.
+        self.xpending_result = xpending_result if xpending_result is not None else [0, None, None, None]
         self.expire_error = expire_error
         # Shared-mode backend (approach (a)): when set, stream reads/appends and
         # key gets are delegated to it so several clients see one shared store.
@@ -155,6 +292,10 @@ class DummyClient:
         self.xautoclaim_calls: list = []
         self.xreadgroup_calls: list = []
         self.xread_calls: list = []
+        self.xgroup_create_calls: list = []
+        self.xpending_calls: list = []
+        self.xinfo_groups_calls: list = []
+        self.xgroup_del_consumer_calls: list = []
         self.xinfo_stream_calls: list = []
         self.sets: list = []
         self.set_calls: list = []  # (key, conditional_set) per set() call
@@ -210,6 +351,9 @@ class DummyClient:
     async def xgroup_create(self, *args, **kwargs):
         if self.xgroup_create_error is not None:
             raise self.xgroup_create_error
+        self.xgroup_create_calls.append(args)
+        if self._streams is not None:
+            return self._streams.xgroup_create(*args, **kwargs)
 
     async def xadd(self, *args, **kwargs):
         self.added.append(args)
@@ -218,15 +362,47 @@ class DummyClient:
 
     async def xack(self, *args, **kwargs):
         self.acked.append(args)
+        if self._streams is not None:
+            return self._streams.xack(*args, **kwargs)
 
     async def xdel(self, *args, **kwargs):
         self.deleted.append(args)
+        if self._streams is not None:
+            return self._streams.xdel(*args, **kwargs)
 
     async def xreadgroup(self, *args, **kwargs):
         if self.xreadgroup_error is not None:
             raise self.xreadgroup_error
         self.xreadgroup_calls.append(args)
+        if self._streams is not None:
+            options = args[3] if len(args) > 3 else None
+            return self._streams.xreadgroup(args[0], args[1], args[2], options)
+        # The canned result models the data stream. In canned mode the control
+        # lanes read nothing: the directed and broadcast reads would otherwise
+        # replay the same canned data entry as a control command. Tests that
+        # exercise control delivery drive ``streams=`` instead.
+        streams = args[0] if args else {}
+        if any(_is_control_stream(name) for name in streams):
+            return None
         return self.xreadgroup_result
+
+    async def xpending(self, *args, **kwargs):
+        self.xpending_calls.append(args)
+        if self._streams is not None:
+            return self._streams.xpending(*args, **kwargs)
+        return self.xpending_result
+
+    async def xinfo_groups(self, *args, **kwargs):
+        self.xinfo_groups_calls.append(args)
+        if self._streams is not None:
+            return self._streams.xinfo_groups(*args, **kwargs)
+        return self.xinfo_groups_result
+
+    async def xgroup_del_consumer(self, *args, **kwargs):
+        self.xgroup_del_consumer_calls.append(args)
+        if self._streams is not None:
+            return self._streams.xgroup_del_consumer(*args, **kwargs)
+        return 0
 
     async def xread(self, *args, **kwargs):
         if self.xread_error is not None:

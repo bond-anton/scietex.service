@@ -249,6 +249,13 @@ MIN_CONTROL_STREAM_MAXLEN: int = 1
 MAX_CONTROL_STREAM_MAXLEN: int = 100_000
 #: Default approximate max length per control stream (``MAXLEN ~``).
 DEFAULT_CONTROL_STREAM_MAXLEN: int = 1000
+#: Suffix appended to the resolved ``consumer_name`` to derive the consumer
+#: group each worker reads its control streams in. It is a suffix on the
+#: consumer rather than on the stream so that every worker gets its own group
+#: on the service-scoped broadcast stream: a consumer group delivers each entry
+#: to exactly one consumer, so a shared group would collapse the broadcast
+#: fan-out. ``consumer_name`` must therefore keep ``{instance_id}``.
+CONTROL_GROUP_SUFFIX: str = ":control"
 #: Lower bound for ``log_stream_maxlen``.
 MIN_LOG_STREAM_MAXLEN: int = 1
 #: Upper bound for ``log_stream_maxlen``.
@@ -286,9 +293,13 @@ class ValkeyWorkerConfig(TaskProcessorConfig, frozen=True):
             ``None`` derives it from the heartbeat/watchdog cadence as
             ``max(1, int(max(2 * heartbeat_interval, 3 * watchdog_interval)))``.
         control_stream_name: Name of the per-worker directed control stream.
-            Both ``{service}`` and ``{instance_id}`` are replaced.
+            Both ``{service}`` and ``{instance_id}`` are replaced. The stream is
+            read in the worker's control group, whose name is the resolved
+            ``consumer_name`` plus ``CONTROL_GROUP_SUFFIX``.
         control_broadcast_stream_name: Name of the service-scoped broadcast
-            control stream. ``{service}`` is replaced.
+            control stream. ``{service}`` is replaced. Each worker reads it in
+            its own control group (see ``CONTROL_GROUP_SUFFIX``) so every worker
+            still receives every entry.
         control_stream_maxlen: Maximum number of entries retained per control
             stream via ``XADD ... MAXLEN ~ N`` (``[1, 100000]``).
         heartbeat_key: Name of the Valkey key holding this worker's heartbeat.
@@ -302,7 +313,11 @@ class ValkeyWorkerConfig(TaskProcessorConfig, frozen=True):
         task_group_name: Name of the consumer group used for task fetching.
             ``{service}`` is replaced with the service name.
         consumer_name: Consumer identifier within the task group. Both
-            ``{service}`` and ``{instance_id}`` are replaced.
+            ``{service}`` and ``{instance_id}`` are replaced. It is also the
+            base of the control-lane consumer group name (with
+            ``CONTROL_GROUP_SUFFIX`` appended), so ``{instance_id}`` must be
+            kept: a constant consumer name would make workers compete for the
+            broadcast stream instead of each receiving every command.
     """
 
     valkey_config: "ValkeyConfig | None" = None

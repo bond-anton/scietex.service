@@ -1,10 +1,13 @@
 """ValkeyTransport control-stream intake tests (AR-123 §4).
 
-Exercises the group-less ``XREAD`` intake path for the per-worker directed
-control stream and the service-scoped broadcast control stream: enqueue,
-no-lease, misroute rejection, deferral, per-stream cursors, fan-out, and the
-ack/requeue/on_started/on_drain control branches. Retention/TTL (step 6) is out
-of scope here.
+Exercises the ``XREADGROUP`` intake path for the per-worker directed control
+stream and the service-scoped broadcast control stream: enqueue, no-lease,
+deferral, group-position advance, fan-out, and the ack/requeue/on_started/
+on_drain control branches. Retention/TTL (step 6) is out of scope here.
+
+Both control lanes are read in the worker's own consumer group, so the tests
+drive a shared in-process backend rather than canned ``XREAD`` results: the
+group position is server state, not transport state.
 """
 
 from collections.abc import Callable
@@ -16,9 +19,11 @@ from scietex.service import ValkeyWorker
 from scietex.service.task_handler import CONFIG_APPLY_TASK_NAME, TASK_CANCEL_TASK_NAME
 from scietex.service.task_handler.schemas import TaskData, TaskResult, TaskTimeout
 from scietex.service.task_handler.wire import encode_task_envelope
+from scietex.service.valkey._glide import RequestError, StreamGroupOptions
 from scietex.service.valkey.config import ValkeyConfig, ValkeyWorkerConfig
+from scietex.service.valkey.transport import TASK_FIELD
 
-from ._helpers import DummyClient, _entry
+from ._helpers import DummyClient, _SharedStreams
 
 
 class _Sink:
@@ -81,21 +86,49 @@ def _control_worker(client: DummyClient, **config) -> ValkeyWorker:
     return worker
 
 
+async def _ready_worker(backend: _SharedStreams, **config) -> tuple[ValkeyWorker, DummyClient]:
+    """Build a worker whose data and control groups all exist in ``backend``.
+
+    The groups are created explicitly (not through ``initialize()``) so the read
+    tests stay decoupled from the worker lifecycle.
+    """
+    client = DummyClient(streams=backend)
+    worker = _control_worker(client, **config)
+    try:
+        await client.xgroup_create(
+            worker._task_stream_name,
+            worker._task_group_name,
+            "0-0",
+            StreamGroupOptions(make_stream=True),
+        )
+    except RequestError as exc:
+        # Two workers on one backend share the service-scoped data group.
+        assert "BUSYGROUP" in str(exc)
+    assert await worker._create_control_groups(client) is True
+    return worker, client
+
+
+def _publish(backend: _SharedStreams, stream_name: str, task_data: TaskData) -> bytes:
+    """Append ``task_data`` to ``stream_name`` and return its entry id."""
+    return backend.xadd(stream_name, [(TASK_FIELD, encode_task_envelope(task_data))])
+
+
 @pytest.mark.asyncio
 async def test_directed_read_enqueues_control_task_without_lease():
     """A control envelope on the directed stream is enqueued, mapped to its
     (stream, entry id), and never leased (AR-123 §4.5/§4.6)."""
     control_id = UUID("22222222-2222-2222-2222-222222222222")
     task_data = _control_task(control_id)
-    client = DummyClient(xread_results=[_entry(b"1-0", encode_task_envelope(task_data)), None])
-    worker = _control_worker(client)
+    backend = _SharedStreams()
+    worker, client = await _ready_worker(backend)
+    entry_id = _publish(backend, worker._control_stream_name, task_data)
     sink = _Sink()
 
     enqueued = await worker._transport.fetch(sink)
 
     assert enqueued is True
     assert sink.enqueued == [task_data]
-    assert worker._control_entry_ids[control_id] == (worker._control_stream_name, b"1-0")
+    assert worker._control_entry_ids[control_id] == (worker._control_stream_name, entry_id)
     # No lease write for control: the only key writes would come from lease/status
     # stores, and neither runs during fetch for a control entry.
     assert client.sets == []
@@ -108,15 +141,16 @@ async def test_non_control_entry_on_control_stream_is_enqueued_as_control():
     classifying the payload, so nothing is skipped at the transport."""
     data_id = UUID("11111111-1111-1111-1111-111111111111")
     data_task = TaskData(task_id=str(data_id), task="dummy", payload=b"{}")
-    client = DummyClient(xread_results=[_entry(b"1-0", encode_task_envelope(data_task)), None])
-    worker = _control_worker(client)
+    backend = _SharedStreams()
+    worker, _client = await _ready_worker(backend)
+    entry_id = _publish(backend, worker._control_stream_name, data_task)
     sink = _Sink()
 
     enqueued = await worker._transport.fetch(sink)
 
     assert enqueued is True
     assert sink.enqueued == [data_task]
-    assert worker._control_entry_ids[data_id] == (worker._control_stream_name, b"1-0")
+    assert worker._control_entry_ids[data_id] == (worker._control_stream_name, entry_id)
 
 
 @pytest.mark.asyncio
@@ -125,8 +159,9 @@ async def test_control_lane_full_defers_then_retries():
     retried on the next poll once the lane accepts it."""
     control_id = UUID("22222222-2222-2222-2222-222222222222")
     task_data = _control_task(control_id)
-    client = DummyClient(xread_results=[_entry(b"1-0", encode_task_envelope(task_data)), None])
-    worker = _control_worker(client)
+    backend = _SharedStreams()
+    worker, _client = await _ready_worker(backend)
+    entry_id = _publish(backend, worker._control_stream_name, task_data)
     sink = _Sink(accept=False)
 
     enqueued = await worker._transport.fetch(sink)
@@ -137,29 +172,29 @@ async def test_control_lane_full_defers_then_retries():
 
     # Lane frees up; the next fetch flushes the deferred entry (no new read).
     sink._accept = True
-    client.xread_results = [None, None]
     enqueued = await worker._transport.fetch(sink)
 
     assert enqueued is True
     assert len(worker._transport._control_deferred) == 0
     assert sink.enqueued == [task_data]
-    assert worker._control_entry_ids[control_id] == (worker._control_stream_name, b"1-0")
+    assert worker._control_entry_ids[control_id] == (worker._control_stream_name, entry_id)
 
 
 @pytest.mark.asyncio
-async def test_ack_control_xdels_entry_without_xack_or_lease_delete():
-    """A control ack XDELs the recorded entry and writes a terminal record, with
-    no XACK (no group) and no lease delete (AR-123 §4.5)."""
+async def test_ack_control_xacks_and_deletes_entry_without_lease_delete():
+    """A successful control ack XACKs the entry, XDELs it, and writes a terminal
+    record, with no lease delete (AR-123 §4.5)."""
     control_id = UUID("22222222-2222-2222-2222-222222222222")
     task_data = _control_task(control_id)
-    client = DummyClient()
-    worker = _control_worker(client)
-    worker._control_entry_ids[control_id] = (worker._control_stream_name, b"1-0")
+    backend = _SharedStreams()
+    worker, client = await _ready_worker(backend)
+    entry_id = _publish(backend, worker._control_stream_name, task_data)
+    assert await worker._transport.fetch(_Sink()) is True
 
     await worker.on_task_completed(task_data, TaskResult(status="success"))
 
-    assert client.deleted == [(worker._control_stream_name, [b"1-0"])]
-    assert client.acked == []
+    assert client.acked == [(worker._control_stream_name, worker._control_group_name, [entry_id])]
+    assert client.deleted == [(worker._control_stream_name, [entry_id])]
     assert client.deleted_keys == []
 
 
@@ -215,45 +250,48 @@ async def test_control_read_happens_when_data_lane_is_full():
     the data read is skipped): the control entry is still enqueued (AR-123 §4.4)."""
     control_id = UUID("22222222-2222-2222-2222-222222222222")
     task_data = _control_task(control_id)
-    client = DummyClient(xread_results=[_entry(b"1-0", encode_task_envelope(task_data)), None])
-    worker = _control_worker(client, task_fetch_batch_size=2)
+    backend = _SharedStreams()
+    worker, client = await _ready_worker(backend, task_fetch_batch_size=2)
     # Seed the data deferred buffer to capacity; a sink that rejects data but
     # accepts control keeps it full, so the data read is skipped.
     for i in range(2):
         d_id = UUID(f"aaaaaaaa-aaaa-aaaa-aaaa-{i:012d}")
         worker._transport._deferred.append((d_id, TaskData(task_id=str(d_id), task="dummy", payload=b"{}"), b"1-0"))
+    _publish(backend, worker._control_stream_name, task_data)
     sink = _Sink(accept=lambda t: t.task == TASK_CANCEL_TASK_NAME)
 
     enqueued = await worker._transport.fetch(sink)
 
     assert enqueued is True
     assert sink.enqueued == [task_data]
-    assert client.xreadgroup_calls == [], "data read must be skipped while the deferred buffer is full"
-    assert client.xread_calls, "control read must still happen despite data backpressure"
+    assert all(worker._task_stream_name not in call[0] for call in client.xreadgroup_calls), (
+        "data read must be skipped while the deferred buffer is full"
+    )
+    assert any(worker._control_stream_name in call[0] for call in client.xreadgroup_calls), (
+        "control read must still happen despite data backpressure"
+    )
 
 
 @pytest.mark.asyncio
-async def test_control_cursor_advances_to_last_entry_id():
-    """The in-memory cursor advances from ``$`` to the last entry id seen, so the
-    next read resumes after it (AR-123 §4.2)."""
+async def test_control_group_position_advances_after_read():
+    """A control read advances the group's ``last-delivered-id`` so the next
+    read resumes after it (the durable replacement for the old in-memory
+    cursor)."""
     first_id = UUID("11111111-1111-1111-1111-111111111111")
     second_id = UUID("22222222-2222-2222-2222-222222222222")
-    client = DummyClient(xread_results=[_entry(b"1-0", encode_task_envelope(_control_task(first_id))), None])
-    worker = _control_worker(client)
+    backend = _SharedStreams()
+    worker, _client = await _ready_worker(backend)
     sink = _Sink()
 
+    first_entry = _publish(backend, worker._control_stream_name, _control_task(first_id))
+    await worker._transport.fetch(sink)
+    assert backend.group_position(worker._control_stream_name, worker._control_group_name) == first_entry
+
+    second_entry = _publish(backend, worker._control_stream_name, _control_task(second_id))
     await worker._transport.fetch(sink)
 
-    client.xread_results = [_entry(b"2-0", encode_task_envelope(_control_task(second_id))), None]
-    await worker._transport.fetch(sink)
-
-    directed_calls = [c for c in client.xread_calls if worker._control_stream_name in c[0]]
-    # The first read seeds from the resolved stream tail (``0-0`` for a stream
-    # the mock reports as absent), not the literal ``$``: a ``$`` cursor would
-    # re-resolve to the live tail on every poll and skip entries published
-    # between polls.
-    assert directed_calls[0][0] == {worker._control_stream_name: "0-0"}
-    assert directed_calls[1][0] == {worker._control_stream_name: b"1-0"}
+    assert backend.group_position(worker._control_stream_name, worker._control_group_name) == second_entry
+    assert [task.task_id for task in sink.enqueued] == [str(first_id), str(second_id)]
 
 
 @pytest.mark.asyncio
@@ -262,43 +300,48 @@ async def test_broadcast_read_enqueues_control_task():
     mapped to its (broadcast stream, entry id) pair (AR-123 §4.4)."""
     control_id = UUID("33333333-3333-3333-3333-333333333333")
     task_data = _broadcast_task(control_id)
-    client = DummyClient(xread_results=[None, _entry(b"7-0", encode_task_envelope(task_data))])
-    worker = _control_worker(client)
+    backend = _SharedStreams()
+    worker, client = await _ready_worker(backend)
+    entry_id = _publish(backend, worker._control_broadcast_stream_name, task_data)
     sink = _Sink()
 
     enqueued = await worker._transport.fetch(sink)
 
     assert enqueued is True
     assert sink.enqueued == [task_data]
-    assert worker._control_entry_ids[control_id] == (worker._control_broadcast_stream_name, b"7-0")
+    assert worker._control_entry_ids[control_id] == (worker._control_broadcast_stream_name, entry_id)
     assert client.sets == []
 
 
 @pytest.mark.asyncio
-async def test_broadcast_read_uses_broadcast_stream_name():
-    """The broadcast read issues ``XREAD`` against the broadcast stream with a
-    cursor seeded from the resolved stream tail (AR-123 §4.2/§4.4)."""
+async def test_broadcast_read_uses_broadcast_stream_name_and_group():
+    """The broadcast read issues ``XREADGROUP`` against the broadcast stream in
+    this worker's control group (AR-123 §4.4)."""
     control_id = UUID("33333333-3333-3333-3333-333333333333")
     task_data = _broadcast_task(control_id)
-    client = DummyClient(xread_results=[None, _entry(b"7-0", encode_task_envelope(task_data))])
-    worker = _control_worker(client)
+    backend = _SharedStreams()
+    worker, client = await _ready_worker(backend)
+    _publish(backend, worker._control_broadcast_stream_name, task_data)
     sink = _Sink()
 
     await worker._transport.fetch(sink)
 
-    broadcast_calls = [c for c in client.xread_calls if worker._control_broadcast_stream_name in c[0]]
-    assert broadcast_calls[0][0] == {worker._control_broadcast_stream_name: "0-0"}
+    broadcast_calls = [c for c in client.xreadgroup_calls if worker._control_broadcast_stream_name in c[0]]
+    assert broadcast_calls[0][0] == {worker._control_broadcast_stream_name: ">"}
+    assert broadcast_calls[0][1] == worker._control_group_name
 
 
 @pytest.mark.asyncio
 async def test_two_workers_each_read_same_broadcast_entry():
-    """Two workers reading the broadcast stream with plain ``XREAD`` both receive
-    the same entry — a shared consumer group could not fan it out (AR-123 §4.1)."""
+    """Two workers reading the broadcast stream in their own consumer groups both
+    receive the same entry — per-worker groups preserve fan-out while keeping
+    each position durable (AR-123 §4.1)."""
     control_id = UUID("44444444-4444-4444-4444-444444444444")
     task_data = _broadcast_task(control_id)
-    entry = _entry(b"7-0", encode_task_envelope(task_data))
-    worker_a = _control_worker(DummyClient(xread_results=[None, entry]))
-    worker_b = _control_worker(DummyClient(xread_results=[None, entry]))
+    backend = _SharedStreams()
+    worker_a, _client_a = await _ready_worker(backend)
+    worker_b, _client_b = await _ready_worker(backend)
+    entry_id = _publish(backend, worker_a._control_broadcast_stream_name, task_data)
     sink_a, sink_b = _Sink(), _Sink()
 
     await worker_a._transport.fetch(sink_a)
@@ -306,6 +349,9 @@ async def test_two_workers_each_read_same_broadcast_entry():
 
     assert sink_a.enqueued == [task_data]
     assert sink_b.enqueued == [task_data]
+    assert worker_a._control_group_name != worker_b._control_group_name
+    assert worker_a._control_entry_ids[control_id] == (worker_a._control_broadcast_stream_name, entry_id)
+    assert worker_b._control_entry_ids[control_id] == (worker_b._control_broadcast_stream_name, entry_id)
 
 
 @pytest.mark.asyncio
@@ -314,8 +360,9 @@ async def test_broadcast_lane_full_defers_then_retries():
     retried on the next poll once the lane accepts it (AR-123 §4.4)."""
     control_id = UUID("33333333-3333-3333-3333-333333333333")
     task_data = _broadcast_task(control_id)
-    client = DummyClient(xread_results=[None, _entry(b"7-0", encode_task_envelope(task_data))])
-    worker = _control_worker(client)
+    backend = _SharedStreams()
+    worker, _client = await _ready_worker(backend)
+    entry_id = _publish(backend, worker._control_broadcast_stream_name, task_data)
     sink = _Sink(accept=False)
 
     enqueued = await worker._transport.fetch(sink)
@@ -327,31 +374,9 @@ async def test_broadcast_lane_full_defers_then_retries():
 
     # Lane frees up; the next fetch flushes the broadcast deferred entry.
     sink._accept = True
-    client.xread_results = [None, None]
     enqueued = await worker._transport.fetch(sink)
 
     assert enqueued is True
     assert len(worker._transport._broadcast_deferred) == 0
     assert sink.enqueued == [task_data]
-    assert worker._control_entry_ids[control_id] == (worker._control_broadcast_stream_name, b"7-0")
-
-
-@pytest.mark.asyncio
-async def test_directed_and_broadcast_cursors_are_independent():
-    """Advancing one control stream's cursor leaves the other's untouched
-    (AR-123 §4.4): the directed and broadcast reads hold separate positions."""
-    directed_id = UUID("11111111-1111-1111-1111-111111111111")
-    broadcast_id = UUID("33333333-3333-3333-3333-333333333333")
-    client = DummyClient(xread_results=[_entry(b"1-0", encode_task_envelope(_control_task(directed_id))), None])
-    worker = _control_worker(client)
-    sink = _Sink()
-
-    await worker._transport.fetch(sink)
-    assert worker._transport._control_cursor == b"1-0"
-    assert worker._transport._broadcast_cursor == "0-0"
-
-    client.xread_results = [None, _entry(b"9-0", encode_task_envelope(_broadcast_task(broadcast_id)))]
-    await worker._transport.fetch(sink)
-
-    assert worker._transport._control_cursor == b"1-0"
-    assert worker._transport._broadcast_cursor == b"9-0"
+    assert worker._control_entry_ids[control_id] == (worker._control_broadcast_stream_name, entry_id)
