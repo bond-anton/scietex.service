@@ -495,6 +495,72 @@ remaining entries via `XREAD`. Returns a `PurgeResult` (`entries_purged`,
 the return value still sees the log output. See
 `src/scietex/service/valkey/purge.py`.
 
+## Calling another service
+
+`ServiceTaskClient` submits a task to another service's stream and awaits its
+tracking record. It is the framework path for service-to-service work: a worker
+that needs another service's capability submits a task envelope to that
+service's stream and polls the result. The API package ships a `TaskClient` with
+the same wire contract, but it is bound to the API's `CacheServerClient`; the
+worker-side client runs against a raw glide client and addresses the target
+service per call. See `src/scietex/service/valkey/service_client.py`.
+
+The constructor takes a **callable** that returns the connected glide client, not
+the client itself:
+
+```python
+ServiceTaskClient(client_provider, *, tracking_ttl=86_400, poll_interval=0.05)
+```
+
+`client_provider` is a late-bound getter, so the client can be constructed
+before the connection exists and survives reconnects. `tracking_ttl` is the TTL
+in seconds for the submitter's tracking record; `poll_interval` is the delay
+between tracking reads while waiting. The wire format matches the worker's:
+submit stream `scietex:{service}:tasks` with a single `task` field carrying
+`msgpack(TaskEnvelope(version=1, data=msgpack(TaskData)))`, and tracking key
+`scietex:{service}:task:{task_id}` holding `msgpack(TaskStatus)` under a TTL.
+
+### Methods
+
+| Method | Contract |
+|---|---|
+| `submit(service, task, payload, *, timeout=None)` | Enqueues the task and returns its `UUID`. Writes the initial `queued` tracking record itself, before the `XADD`, so the record exists before the entry is visible. |
+| `get_status(service, task_id)` | Returns the decoded `TaskStatus`, or `None` when the record is absent, expired, or undecodable. |
+| `wait(service, task_id, *, timeout)` | Polls the tracking record until it reaches `completed`, `failed`, or `cancelled`, and returns the terminal `TaskStatus`. Raises `ServiceTaskTimeout` when the deadline passes first. |
+| `call(service, task, payload, *, timeout=None)` | `submit` + `wait`, then raises `ServiceTaskError` when the status is not `completed`; returns the decoded `result` bytes (`b""` when `result` is `None`). |
+
+### Exceptions
+
+- `ServiceTaskError` — the task did not complete successfully. Carries the
+  tracking record's `error_code` and `error` verbatim (plus `retryable`), so the
+  caller can branch on the worker's taxonomy. It is also raised with
+  `CLIENT_UNAVAILABLE` when the client provider returns `None`.
+- `ServiceTaskTimeout` — a subclass of `ServiceTaskError` (error code `TIMEOUT`).
+  The tracking record never reached a terminal state before the caller's
+  deadline. Catch `ServiceTaskError` when the distinction does not matter.
+- `DEFAULT_CALL_TIMEOUT = 30.0` — the deadline `call` applies when its
+  `timeout` is `None`. A task submitted without a timeout is still bounded by
+  the worker's configured `task_timeout`; this constant is only the caller's
+  safety net against an entry that is never processed, so a caller cannot block
+  forever.
+
+### Example
+
+```python
+import msgspec
+
+payload = msgspec.json.encode({"device_id": "adc-main", "channel": 1, "samples": 64})
+result = await client.call("AdcService", "adc:read", payload)
+reading = msgspec.json.decode(result)
+```
+
+### Latency
+
+The worker's data-lane fetch wait is hardcoded: the data read uses
+`StreamReadGroupOptions(..., block_ms=1000)` (`transport.py:160`), so each poll
+of the stream can wait up to one second. A call therefore includes that read
+wait even for a trivial task.
+
 ## Wire Format
 
 Each task stream entry's value is a **versioned transport envelope**, not a

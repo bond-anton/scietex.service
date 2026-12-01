@@ -23,6 +23,9 @@ Public exports:
       ``scietex:{service}:config``).
     - :class:`ValkeyControlPublisher` — Producer surface for Valkey control
       commands (``direct``/``broadcast``/``resolve_owner``).
+    - :class:`ServiceTaskClient` — Worker-side client for submitting tasks to
+      another service's stream (data lane) and awaiting their tracking records,
+      with :class:`ServiceTaskError` / :class:`ServiceTaskTimeout`.
     - :class:`PollingBackend` — Valkey polling backend for the worker watcher.
     - :class:`PurgeResult` — Outcome of :func:`purge_task_stream` (entries
       purged and any errors).
@@ -47,6 +50,7 @@ from .config import (
 from .config_source import ValkeyConfigSource
 from .control import ValkeyControlPublisher
 from .purge import PurgeResult, purge_task_stream
+from .service_client import ServiceTaskClient, ServiceTaskError, ServiceTaskTimeout
 from .watch import PollingBackend
 from .worker import ValkeyWorker
 
@@ -62,6 +66,9 @@ __all__ = [
     "ValkeyWorkerConfig",
     "ValkeyConfigSource",
     "ValkeyControlPublisher",
+    "ServiceTaskClient",
+    "ServiceTaskError",
+    "ServiceTaskTimeout",
     "ValkeyWorker",
     "PollingBackend",
     "PurgeResult",

@@ -17,5 +17,9 @@ configuration structs. Requires the ``valkey`` extra.
 .. autoclass:: scietex.service.valkey.ValkeyBaseConfig
 .. autoclass:: scietex.service.valkey.ValkeyConfig
 .. autoclass:: scietex.service.valkey.ValkeyWorkerConfig
+.. autoclass:: scietex.service.valkey.ServiceTaskClient
+   :members:
+.. autoclass:: scietex.service.valkey.ServiceTaskError
+.. autoclass:: scietex.service.valkey.ServiceTaskTimeout
 .. autofunction:: scietex.service.valkey.purge_task_stream
 .. autoclass:: scietex.service.valkey.PurgeResult
