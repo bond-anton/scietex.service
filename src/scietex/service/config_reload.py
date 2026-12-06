@@ -811,16 +811,15 @@ class ConfigReloader:
         return await self.apply_envelope(payload, source="remote")
 
     async def store(self, source: ConfigSource, *, target: str = "remote") -> ConfigStoreOutcome:
-        """Persist the current effective config back to ``source``.
+        """Persist the applied patch back to ``source``.
 
-        Builds a :class:`ConfigSections` snapshot from the resolved effective
-        core (the ``current`` snapshot as a dict) plus the merged effective
-        service structs (encoded with ``msgspec.to_builtins``), wraps it in a
-        signed envelope at the current revision, and hands it to
-        ``source.store`` (§6.2). The remote desired-state envelope stays
-        concrete (effective) by design. The declarative view is exposed
-        separately through :meth:`show_declarative` and the local ``config.yml``
-        artifact. A source store failure maps to ``CONFIG_SOURCE_UNAVAILABLE``
+        Publishes :meth:`applied_patch` — the prior L2 layers unioned with every
+        L3 patch applied this run, explicit ``null`` tombstones kept and no L1
+        or L0 value — as a :class:`ConfigSections` inside a signed envelope at
+        the current revision, and hands it to ``source.store`` (§6.2). The
+        stored L3 is the applied desired state, not an effective snapshot, so
+        an L1-only key is never republished where it would outrank L1 forever.
+        A source store failure maps to ``CONFIG_SOURCE_UNAVAILABLE``
         (transient); a local disk write failure is ``CONFIG_STORE_FAILED``
         (`ConfigManager.write_local`).
 
@@ -834,7 +833,8 @@ class ConfigReloader:
                 error_code=REMOTE_CONFIG_DISABLED,
                 error="remote config is disabled",
             )
-        sections = self.show()
+        patch = self.applied_patch()
+        sections = ConfigSections(core=patch.core, services=patch.services)
         settings = msgspec.msgpack.encode(sections)
         digest = hashlib.sha256(settings).hexdigest()
         signature = ""

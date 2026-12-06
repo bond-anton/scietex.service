@@ -1,5 +1,6 @@
 """ConfigManager store tests (AR-105)."""
 
+import msgspec
 import pytest
 
 from scietex.service import config_manager as config_manager_module
@@ -9,10 +10,20 @@ from scietex.service.config_reload import (
     CONFIG_STORE_FAILED,
     REMOTE_CONFIG_DISABLED,
     ConfigSections,
+    decode_config_envelope,
     read_local_config,
 )
 
 from ._helpers import FakeConfigSource, build_manager, make_envelope
+
+DEMO_SECTION = "demo"
+
+
+class DemoSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """A minimal section, enough to prove L1-only keys stay out of a store."""
+
+    batch_size: int = 100
+    greeting: str = "hello"
 
 
 @pytest.mark.asyncio
@@ -114,6 +125,35 @@ async def test_store_disabled_returns_disabled(tmp_path):
     assert outcome.stored is False
     assert outcome.error_code == REMOTE_CONFIG_DISABLED
     assert source.stored == []
+
+
+@pytest.mark.asyncio
+async def test_store_remote_publishes_applied_patch_without_l1(tmp_path):
+    """The published envelope carries the applied patch: an L1-only key is not
+    republished as L3, and a services-only apply leaves ``core`` absent."""
+    manager = build_manager(tmp_path, enabled=True)
+    manager.register_section(
+        DEMO_SECTION,
+        DemoSettings,
+        apply=lambda _: None,
+        bootstrap=lambda: {"batch_size": 777},
+    )
+    manager.seed_bootstrap()
+    source = FakeConfigSource()
+    manager.attach_source(source)
+    await manager.apply_envelope(
+        make_envelope(ConfigSections(services={DEMO_SECTION: {"greeting": "howdy"}})),
+        source="remote",
+    )
+
+    outcome = await manager.store_config("remote")
+
+    assert outcome.stored is True
+    envelope = decode_config_envelope(source.stored[0])
+    assert envelope is not None
+    published = msgspec.msgpack.decode(envelope.settings, type=ConfigSections)
+    assert published.core is None
+    assert published.services == {DEMO_SECTION: {"greeting": "howdy"}}
 
 
 @pytest.mark.asyncio
