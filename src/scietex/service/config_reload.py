@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 import msgspec
 
-from .config_merge import merge_all, resolve_section
+from .config_merge import merge_all, patch_merge, resolve_section
 
 #: Current wire-format version of the config envelope.
 CONFIG_ENVELOPE_VERSION: int = 2
@@ -372,6 +372,12 @@ class ConfigReloader:
         # Core patch layers. The reloader owns only L2 (declarative) and L3
         # (remote); L0 lives in the processor and L1 carries no core (§5).
         self._core_layers: dict[str, dict | None] = {"L2": None, "L3": None}
+        # Applied L3 patch history for this run (section name -> patch, plus the
+        # core patch). ``applied_patch`` unions it with the prior L2 layers; a
+        # layer is replaced wholesale per envelope, so accumulation needs its
+        # own record.
+        self._applied_sections: dict[str, dict] = {}
+        self._applied_core: dict = {}
 
     def register_section(
         self,
@@ -424,6 +430,8 @@ class ConfigReloader:
             self._section_layers[name] = {"L1": None, "L2": None, "L3": None}
         self._resolved = {}
         self._core_layers = {"L2": None, "L3": None}
+        self._applied_sections = {}
+        self._applied_core = {}
 
     def seed_bootstrap(self) -> None:
         """Seed each registered section's L1 patch from its bootstrap provider.
@@ -677,9 +685,13 @@ class ConfigReloader:
             # core apply succeeded (validate-before-swap).
             for name, _, candidate in resolved:
                 self._section_layers[name]["L3"] = sections.services[name]
+                self._applied_sections[name] = patch_merge(
+                    self._applied_sections.get(name, {}), sections.services[name]
+                )
                 self._resolved[name] = candidate
             if sections.core is not None:
                 self._core_layers["L3"] = sections.core
+                self._applied_core = patch_merge(self._applied_core, sections.core)
 
             self._applied_revision = envelope.revision
             self._applied_hash = envelope.hash
@@ -889,6 +901,28 @@ class ConfigReloader:
             if merged:
                 view[name] = merged
         return view
+
+    def applied_patch(self) -> DeclarativeSections:
+        """Return the applied remote patch: prior L2 unioned with this run's L3.
+
+        The per-leaf last-writer-wins union of the L2 layers already in memory
+        (the persisted ``config.yml`` applied at startup) with every L3 patch
+        applied since the last :meth:`reset`. An explicit ``None`` survives as a
+        tombstone, and no L1 or L0 value is ever included: a value only a lower
+        layer supplied stays out, so persisting this patch never pins it above
+        the layer that owns it. A section is omitted when its union is empty and
+        ``core`` is ``None`` when no layer set a core key.
+
+        This is the payload for the local ``config.yml`` artifact and for a
+        store back to the remote source; a reconcile command diffs against it.
+        """
+        services: dict[str, dict] = {}
+        for name, layers in self._section_layers.items():
+            merged = patch_merge(layers["L2"] or {}, self._applied_sections.get(name, {}))
+            if merged:
+                services[name] = merged
+        core = patch_merge(self._core_layers["L2"] or {}, self._applied_core)
+        return DeclarativeSections(core=core or None, services=services)
 
     @property
     def enabled(self) -> bool:

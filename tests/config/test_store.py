@@ -19,6 +19,7 @@ from ._helpers import FakeConfigSource, build_manager, make_envelope
 async def test_store_disk_writes_local_file(tmp_path):
     """``config:store`` to disk writes ``<conf_dir>/config.yml``."""
     manager = build_manager(tmp_path, enabled=True)
+    await manager.apply_envelope(make_envelope(ConfigSections(core={"task_timeout": 9.0})), source="remote")
 
     outcome = await manager.store_config("disk")
 
@@ -27,8 +28,23 @@ async def test_store_disk_writes_local_file(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_store_disk_without_apply_leaves_file_untouched(tmp_path):
+    """A disk store with no applied config is a no-op: it must not create or
+    erase ``config.yml`` (an empty file would wipe the startup cache)."""
+    path = tmp_path / "config.yml"
+    path.write_text("core:\n  task_timeout: 9.0\n")
+    before = path.read_bytes()
+    manager = build_manager(tmp_path, enabled=True)
+
+    outcome = await manager.store_config("disk")
+
+    assert outcome.stored is True
+    assert path.read_bytes() == before
+
+
+@pytest.mark.asyncio
 async def test_store_disk_round_trips_merged_patch(tmp_path):
-    """The stored file carries the merged patch view, not the resolved snapshot.
+    """The stored file carries the applied patch view, not the resolved snapshot.
 
     Apply a partial core patch, store to disk, then read the file back: the
     persisted ``core`` must contain exactly the explicitly-set keys (the patch),
@@ -65,6 +81,7 @@ async def test_store_both_writes_disk_and_source(tmp_path):
     manager = build_manager(tmp_path, enabled=True)
     source = FakeConfigSource()
     manager.attach_source(source)
+    await manager.apply_envelope(make_envelope(ConfigSections(core={"task_timeout": 9.0})), source="remote")
 
     outcome = await manager.store_config("both")
 
@@ -121,6 +138,7 @@ async def test_write_local_failure_is_store_failed(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config_manager_module, "write_local_config", boom)
     manager = build_manager(tmp_path, enabled=True)
+    await manager.apply_envelope(make_envelope(ConfigSections(core={"task_timeout": 9.0})), source="remote")
 
     outcome = await manager.store_config("disk")
 

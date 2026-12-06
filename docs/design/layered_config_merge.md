@@ -462,14 +462,23 @@ merged effect are still distinct revisions, as today.
 
 ### 6.2 `config:store`
 
-**Persist the merged effective config as a complete snapshot.** `config:store
---target disk` writes the merged result, so a store -> restart cycle reproduces
-the effective config exactly. Justification: a snapshot is by definition
-self-contained; an operator asking to store wants a restorable artifact, not a
-delta. For `--target remote`, the effective `ConfigSections` (resolved core +
-merged effective service structs) is published back unchanged in shape. The core
-is the resolved effective snapshot (all eight fields), matching the `settings`
-view of `config:show` (§6.3), not the merged patch.
+**Persist the applied patch, never the merged effective view.** `config:store
+--target disk` writes `ConfigReloader.applied_patch()`: the per-leaf
+last-writer-wins union of the prior L2 layers (the `config.yml` applied at
+startup) and every L3 patch applied in this run, with explicit `null` tombstones
+preserved and no value that only L1 or L0 supplied. A disk store with nothing
+applied this run is a no-op (`revision == 0`), so it cannot erase the startup
+cache by writing an empty file. For `--target remote`, the same applied patch is
+published as the envelope's `ConfigSections`, so the stored L3 is the applied
+desired state, not an effective snapshot.
+
+Justification: L2 is a layer, not a snapshot. Writing the merged view copied
+every L1 value into L2, where it outranked L1 forever (a device declared only in
+L1 became permanent and could not be removed), and `merge_all` erased L3 `null`
+tombstones on the way out. A patch keeps the layer semantics: absent = inherit,
+`null` = clear. `config:show` still exposes both views (§6.3), and
+`show_declarative()` remains the declared union including L1 for consumers that
+need it.
 
 ### 6.3 `config:show`
 
@@ -572,21 +581,22 @@ the single source of L1; the service never reads the file directly once migrated
 
 ### 6.8 Auto-persist-on-remote-apply
 
-**Write the merged snapshot.** The successful-remote auto-persist
+**Write the applied patch.** The successful-remote auto-persist
 (`transport_worker.py:131-132` -> `ConfigManager.write_local`) writes the same
-merged view as `config:store --target disk`, i.e. the merged result of all
-layers, not the remote layer alone. Justification: the file is defined as the
-framework's namespaced snapshot, and writing the merged result makes it a
-faithful durable mirror that re-applies ahead of the remote read on the next
-start; writing only the remote patch would make the file mean something different
-than config:store writes, and would leave a restart that never saw remote unable
-to reproduce the last effective config.
+`applied_patch()` view as `config:store --target disk`: the prior L2 layers
+unioned with every L3 patch applied this run. It does not write the merged
+result of all layers. Justification: the file is the new L2 layer, and a layer
+holds only what a writer explicitly set; writing the merged view pinned L1 and
+L0 values into L2 above the layers that own them, so an L1 removal could never
+take effect and an L3 `null` clear was lost on the way to disk.
 
-Consequence to state in operator docs: once a field is written explicitly into
-L2, it shadows L1 for that field. This is intended — L2 is the newer authority
-between the bootstrap and the live remote — but it means changing `modbus.yml`
-alone will not move a field that the framework has already snapshotted. The
-merged patch keeps only explicitly-set keys, so unset fields stay live.
+Consequence to state in operator docs: only keys an applied patch (or the
+previous file) set are in `config.yml`; unset fields stay live. A field set only
+in L1 is never copied into L2, so editing or removing it in `modbus.yml` still
+moves the effective config, and a field the remote layer explicitly cleared is
+persisted as `null`, which keeps masking L1 across a restart. Once a key is in
+L2 it shadows L1 for that field, which is intended — L2 is the newer authority
+between the bootstrap and the live remote.
 
 ## 7. Backward compatibility / migration
 

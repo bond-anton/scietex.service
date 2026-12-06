@@ -39,6 +39,24 @@ def merge_all(base: Mapping[str, Any], patches: Sequence[Mapping[str, Any] | Non
     return merged
 
 
+def patch_merge(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
+    """Union two patch dicts per leaf, later writer wins; ``None`` is a tombstone.
+
+    Like :func:`merge`, but an explicit ``None`` is kept as a value instead of
+    popping the key: a layer patch carries ``None`` = "clear" (§2.1), and a
+    persisted patch must preserve that intent. Nested dicts merge recursively
+    only when both sides hold a dict; any other value (``None`` included)
+    replaces. Returns a new dict; neither input is mutated.
+    """
+    out = dict(base)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = patch_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
 def resolve_section(
     struct_type: type[T],
     layers: Sequence[Mapping[str, Any] | None],
@@ -68,4 +86,4 @@ def _l0_base(
     return msgspec.to_builtins(defaults)
 
 
-__all__ = ["merge", "merge_all", "resolve_section"]
+__all__ = ["merge", "merge_all", "patch_merge", "resolve_section"]

@@ -3,7 +3,7 @@
 import msgspec
 import pytest
 
-from scietex.service.config_merge import merge, merge_all, resolve_section
+from scietex.service.config_merge import merge, merge_all, patch_merge, resolve_section
 
 
 class Serial(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -90,6 +90,39 @@ def test_merge_all_skips_none_and_empty():
 def test_merge_all_folds_low_to_high():
     base = {"host": "base"}
     assert merge_all(base, [{"host": "low"}, {"host": "high"}]) == {"host": "high"}
+
+
+# --- patch_merge: tombstone-preserving union ---------------------------------
+
+
+def test_patch_merge_preserves_null_tombstone():
+    # Unlike merge, an explicit null stays in the patch as "clear".
+    assert patch_merge({"host": "a", "port": 502}, {"host": None}) == {"host": None, "port": 502}
+
+
+def test_patch_merge_last_writer_wins_per_leaf():
+    assert patch_merge({"host": "low"}, {"host": "high"}) == {"host": "high"}
+    assert patch_merge({"serial": {"port": "p", "baudrate": 9600}}, {"serial": {"baudrate": 19200}}) == {
+        "serial": {"port": "p", "baudrate": 19200}
+    }
+    # A later null at leaf level wins over an earlier value.
+    assert patch_merge({"serial": {"baudrate": 9600}}, {"serial": {"baudrate": None}}) == {"serial": {"baudrate": None}}
+
+
+def test_patch_merge_branch_replacement_in_both_directions():
+    assert patch_merge({"devices": {1: {"address": 1}}}, {"devices": None}) == {"devices": None}
+    assert patch_merge({"devices": None}, {"devices": {1: {"address": 1}}}) == {"devices": {1: {"address": 1}}}
+    assert patch_merge({"devices": {1: {"address": 1}}}, {"devices": [1]}) == {"devices": [1]}
+
+
+def test_patch_merge_does_not_mutate_inputs():
+    base = {"serial": {"port": "p"}, "host": "a"}
+    patch = {"serial": {"baudrate": 19200}, "host": None}
+    result = patch_merge(base, patch)
+    assert base == {"serial": {"port": "p"}, "host": "a"}
+    assert patch == {"serial": {"baudrate": 19200}, "host": None}
+    assert result is not base
+    assert result["serial"] is not base["serial"]
 
 
 # --- resolve_section: per-layer resolution -----------------------------------

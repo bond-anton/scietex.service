@@ -650,8 +650,8 @@ def test_show_declarative_settings_is_merged_patch_view(tmp_path):
 
 def test_store_then_restart_preserves_patch_intent(tmp_path):
     """A store→restart cycle keeps the patch intent: the local file is written as
-    the merged patch view and re-applied without pinning resolved values, so
-    absent fields still resolve to auto-tune/default at read time (v6 §6.2)."""
+    the applied patch and re-applied without pinning resolved values, so absent
+    fields still resolve to auto-tune/default at read time (v6 §6.2)."""
     proc = make_processor(
         tmp_path,
         remote_config_enabled=True,
@@ -659,6 +659,15 @@ def test_store_then_restart_preserves_patch_intent(tmp_path):
         max_concurrent_tasks=None,
         task_timeout=None,
     )
+    # A partial remote apply is what gives the reloader a patch to persist; the
+    # keys it omits (task_timeout, max_concurrent_tasks) stay out of the file.
+    applied = asyncio.run(
+        proc._config_manager.apply_envelope(
+            encode_config_envelope(ConfigSections(core={"task_handler_start_timeout": 6.0}), revision=1),
+            source="remote",
+        )
+    )
+    assert applied.applied is True
     assert proc._config_manager.write_local().stored is True
 
     # A fresh processor over the same conf_dir applies the persisted file.

@@ -335,9 +335,10 @@ async def test_validate_before_swap_rejects_out_of_range_core(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_auto_persist_writes_merged_snapshot(tmp_path):
-    """A successful remote apply is auto-persisted as the merged patch — the
-    union of every layer's explicitly-set keys — not the remote layer alone."""
+async def test_auto_persist_writes_applied_patch(tmp_path):
+    """A successful remote apply is auto-persisted as the applied patch — the L3
+    patch unioned with the prior L2 patch — not the merged view: an L1-only
+    field is never copied into L2, where it would outrank L1 forever."""
     worker = LayeredWorker(tmp_path, bootstrap=lambda: {"batch_size": 777, "greeting": "L1"})
     worker.seed_config_bootstrap()
 
@@ -355,7 +356,122 @@ async def test_auto_persist_writes_merged_snapshot(tmp_path):
 
     snapshot = read_local_config(tmp_path / "config.yml")
     assert snapshot is not None
-    # The service section carries both the L1 field and the L3 override.
-    assert snapshot.services[DEMO_SECTION] == {"batch_size": 777, "greeting": "howdy"}
-    # The core block is the merged core patch.
+    # Only the L3 override is persisted; the L1-only ``batch_size`` stays out.
+    assert snapshot.services[DEMO_SECTION] == {"greeting": "howdy"}
     assert snapshot.core == {"task_timeout": 30.0}
+
+
+@pytest.mark.asyncio
+async def test_remote_apply_keeps_prior_l2_and_drops_l1_only_keys(tmp_path):
+    """An apply on top of a persisted L2 layer writes the union of L2 and the L3
+    patch only; a key that neither set stays out even though L1 sets it."""
+    worker = LayeredWorker(tmp_path, bootstrap=lambda: {"batch_size": 777, "greeting": "L1"})
+    worker.seed_config_bootstrap()
+    write_local_config(tmp_path / "config.yml", DeclarativeSections(services={DEMO_SECTION: {"greeting": "L2"}}))
+    local = await worker._config_manager.apply_local_file()
+    assert local is not None and local.applied is True
+
+    await worker._config_manager.apply_envelope(
+        _envelope(revision=2, services={DEMO_SECTION: {"retries": 9}}),
+        source="remote",
+    )
+    worker._config_manager.write_local()
+
+    snapshot = read_local_config(tmp_path / "config.yml")
+    assert snapshot is not None
+    assert snapshot.services[DEMO_SECTION] == {"greeting": "L2", "retries": 9}
+
+
+@pytest.mark.asyncio
+async def test_l3_null_tombstone_survives_write_local(tmp_path):
+    """An L3 ``null`` is persisted as an explicit tombstone, not erased: a
+    restart must still see the clear rather than silently inherit L1."""
+    worker = LayeredWorker(tmp_path, bootstrap=lambda: {"batch_size": 777})
+    worker.seed_config_bootstrap()
+
+    await worker._config_manager.apply_envelope(
+        _envelope(revision=1, services={DEMO_SECTION: {"batch_size": None}}),
+        source="remote",
+    )
+    outcome = worker._config_manager.write_local()
+
+    assert outcome.stored is True
+    snapshot = read_local_config(tmp_path / "config.yml")
+    assert snapshot is not None
+    assert snapshot.services[DEMO_SECTION] == {"batch_size": None}
+
+
+@pytest.mark.asyncio
+async def test_successive_applies_accumulate_in_l2(tmp_path):
+    """Two remote applies accumulate in the persisted patch rather than the
+    second replacing the first: the L3 layer is per-envelope, the applied patch
+    is the run's union."""
+    worker = LayeredWorker(tmp_path)
+
+    await worker._config_manager.apply_envelope(
+        _envelope(revision=1, services={DEMO_SECTION: {"greeting": "howdy"}}),
+        source="remote",
+    )
+    worker._config_manager.write_local()
+    await worker._config_manager.apply_envelope(
+        _envelope(revision=2, services={DEMO_SECTION: {"retries": 9}}),
+        source="remote",
+    )
+    worker._config_manager.write_local()
+
+    snapshot = read_local_config(tmp_path / "config.yml")
+    assert snapshot is not None
+    assert snapshot.services[DEMO_SECTION] == {"greeting": "howdy", "retries": 9}
+
+
+@pytest.mark.asyncio
+async def test_write_touching_one_section_keeps_other_section_l2(tmp_path):
+    """A write that touches one section leaves every other section's L2 content
+    and the core patch intact (a partial envelope is normal)."""
+    worker = LayeredWorker(tmp_path)
+    worker.register_config_settings("other", DemoSettings, apply=lambda _: None)
+    write_local_config(
+        tmp_path / "config.yml",
+        DeclarativeSections(
+            core={"task_timeout": 30.0},
+            services={DEMO_SECTION: {"greeting": "L2"}, "other": {"retries": 4}},
+        ),
+    )
+    local = await worker._config_manager.apply_local_file()
+    assert local is not None and local.applied is True
+
+    await worker._config_manager.apply_envelope(
+        _envelope(revision=2, services={"other": {"batch_size": 8}}),
+        source="remote",
+    )
+    worker._config_manager.write_local()
+
+    snapshot = read_local_config(tmp_path / "config.yml")
+    assert snapshot is not None
+    assert snapshot.core == {"task_timeout": 30.0}
+    assert snapshot.services[DEMO_SECTION] == {"greeting": "L2"}
+    assert snapshot.services["other"] == {"retries": 4, "batch_size": 8}
+
+
+@pytest.mark.asyncio
+async def test_l1_key_removal_disappears_when_l2_has_no_key(tmp_path):
+    """A persisted apply must not pin an L1-only key into L2: removing that key
+    from L1 drops it from the effective view back to the L0 default."""
+    l1: dict = {"batch_size": 777}
+    worker = LayeredWorker(tmp_path, bootstrap=lambda: dict(l1))
+    worker.seed_config_bootstrap()
+    assert _demo(worker).batch_size == 777
+
+    await worker._config_manager.apply_envelope(
+        _envelope(revision=1, services={DEMO_SECTION: {"greeting": "howdy"}}),
+        source="remote",
+    )
+    worker._config_manager.write_local()
+    snapshot = read_local_config(tmp_path / "config.yml")
+    assert snapshot is not None
+    assert "batch_size" not in snapshot.services[DEMO_SECTION]
+
+    l1.clear()
+    worker.seed_config_bootstrap()
+
+    assert _demo(worker).batch_size == DemoSettings().batch_size

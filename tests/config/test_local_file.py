@@ -101,14 +101,17 @@ async def test_apply_local_file_with_signing_key_applies(tmp_path):
     assert manager.revision == 1
 
 
-def test_write_local_round_trips_atomically(tmp_path):
-    """``write_local`` writes a decodable snapshot that round-trips back."""
+@pytest.mark.asyncio
+async def test_write_local_round_trips_atomically(tmp_path):
+    """``write_local`` writes a decodable snapshot of the applied patch that
+    round-trips back."""
     manager = build_manager(tmp_path, enabled=True)
+    await manager.apply_envelope(make_envelope(ConfigSections(core={"task_timeout": 9.0})), source="remote")
 
     outcome = manager.write_local()
 
     assert outcome.stored is True
     assert outcome.target == "disk"
     assert outcome.path == str(tmp_path / "config.yml")
-    assert read_local_config(tmp_path / "config.yml") == DeclarativeSections(core=None, services={})
+    assert read_local_config(tmp_path / "config.yml") == DeclarativeSections(core={"task_timeout": 9.0}, services={})
     assert [entry.name for entry in tmp_path.iterdir()] == ["config.yml"]

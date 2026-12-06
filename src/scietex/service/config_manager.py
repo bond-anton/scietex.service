@@ -220,17 +220,29 @@ class ConfigManager:
         )
 
     def write_local(self) -> ConfigStoreOutcome:
-        """Write the merged patch view to ``<conf_dir>/<config_file>``.
+        """Write the applied remote patch to ``<conf_dir>/<config_file>``.
 
-        Writes the reloader's merged patch view so a store→restart cycle
-        preserves which keys were explicitly set (and any explicit ``null``
-        clears) rather than pinning resolved values. Uses the reloader's atomic
-        ``write_local_config``; a failure returns ``CONFIG_STORE_FAILED`` and
-        leaves any previous file intact.
+        Writes :meth:`ConfigReloader.applied_patch` — the prior L2 layers
+        unioned with every L3 patch applied this run, explicit ``null``
+        tombstones kept and no L1/L0 value — so a store→restart cycle preserves
+        the applied remote intent without pinning a lower layer's value into L2.
+        A no-op when nothing was applied this run (``revision == 0``): there is
+        no patch to write, and an empty file would erase the cache. Uses the
+        reloader's atomic ``write_local_config``; a failure returns
+        ``CONFIG_STORE_FAILED`` and leaves any previous file intact.
         """
         path = self._conf_dir / self._config_file
+        if self._reloader.revision == 0:
+            self._logger.debug("Skipping local config write: no applied config this run")
+            return ConfigStoreOutcome(
+                stored=True,
+                target="disk",
+                path=str(path),
+                revision=self._reloader.revision,
+                hash=self._reloader.hash,
+            )
         try:
-            write_local_config(path, self._reloader.show_declarative())
+            write_local_config(path, self._reloader.applied_patch())
         except Exception as exc:
             self._logger.error("Failed to write local config %s: %s", path, exc)
             return ConfigStoreOutcome(
